@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: velvet-noir-server
+    runtime: node
+    plan: free
+    buildCommand: corepack enable && pnpm install --frozen-lockfile
+    startCommand: pnpm start:server
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: CORS_ORIGIN
+        value: "*"
+      - key: VELVET_NOIR_BOTS
+        value: "on"
+      - key: DATABASE_URL
+        sync: false
+      - key: REDIS_URL
+        sync: false

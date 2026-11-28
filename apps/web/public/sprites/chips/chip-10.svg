@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+<circle cx="32" cy="32" r="31" fill="#F4F0EA" stroke="#F4F0EA" stroke-opacity="0.55"/>
+<rect x="29" y="1.5" width="6" height="9" fill="#0F1014" transform="rotate(0 32 32)"/><rect x="29" y="1.5" width="6" height="9" fill="#0F1014" transform="rotate(45 32 32)"/><rect x="29" y="1.5" width="6" height="9" fill="#0F1014" transform="rotate(90 32 32)"/><rect x="29" y="1.5" width="6" height="9" fill="#0F1014" transform="rotate(135 32 32)"/><rect x="29" y="1.5" width="6" height="9" fill="#0F1014" transform="rotate(180 32 32)"/><rect x="29" y="1.5" width="6" height="9" fill="#0F1014" transform="rotate(225 32 32)"/><rect x="29" y="1.5" width="6" height="9" fill="#0F1014" transform="rotate(270 32 32)"/><rect x="29" y="1.5" width="6" height="9" fill="#0F1014" transform="rotate(315 32 32)"/>
+<circle cx="32" cy="32" r="20" fill="#F4F0EA" stroke="#0F1014" stroke-width="1"/>
+<circle cx="32" cy="32" r="17" fill="none" stroke="#0F1014" stroke-opacity="0.5" stroke-dasharray="2 3"/>
+<path d="M5 7L11 2V26M5 26H17" transform="translate(22.02 25.50) scale(0.4643)" fill="none" stroke="#0F1014" stroke-width="3.8" stroke-linecap="square" stroke-linejoin="miter"/><path d="M6 2H14L18 7V21L14 26H6L2 21V7Z" transform="translate(32.70 25.50) scale(0.4643)" fill="none" stroke="#0F1014" stroke-width="3.8" stroke-linecap="square" stroke-linejoin="miter"/>
+</svg>

@@ -1,0 +1,719 @@
+syntax = "proto3";
+
+package velvet_noir.table.v1;
+
+// ============================================================================
+// Velvet Noir — Authoritative Multiplayer Card Table Protocol (Zero Trust)
+// ============================================================================
+// Clients NEVER send authoritative state (cards, chip totals, turns, winners).
+// Clients ONLY send intent packets (REQ_SIT_AT_SEAT, REQ_TABLE_ACTION, etc.).
+
+enum ClientIntentType {
+  CLIENT_INTENT_UNSPECIFIED = 0;
+  REQ_SIT_AT_SEAT = 1;
+  REQ_TABLE_ACTION = 2;
+  REQ_LEAVE_SEAT = 3;
+  REQ_SPECTATE_TABLE = 4;
+  REQ_SYNC_TABLE = 5;
+  REQ_QUEUE_TABLE = 6;
+  REQ_LEAVE_QUEUE = 7;
+  REQ_SYNC_FLOOR = 8;
+  REQ_FLOOR_EMOTE = 9;
+  REQ_SHARD_HOP = 10;
+  REQ_CREATE_PRIVATE_LOBBY = 11;
+  REQ_JOIN_PRIVATE_LOBBY = 12;
+  REQ_UPDATE_LOBBY_CONFIG = 13;
+  REQ_SPECTATOR_REACTION = 14;
+  REQ_EQUIP_COSMETIC = 15;
+  REQ_CLAIM_MISSION = 16;
+  REQ_ORDER_TABLE_SERVICE = 17;
+  REQ_CHANGE_FLOOR = 18;
+  REQ_SLOT_SPIN = 19;
+}
+
+enum GameType {
+  GAME_TYPE_UNSPECIFIED = 0;
+  TEEN_PATTI = 1;
+  TEXAS_HOLDEM = 2;
+  BLACKJACK = 3;
+  ROULETTE = 4;
+  SLOTS = 5;
+}
+
+enum TeenPattiVariant {
+  TEEN_PATTI_VARIANT_UNSPECIFIED = 0;
+  CLASSIC = 1;
+  MUFLIS = 2;
+  AK47 = 3;
+  NINE_NINE_NINE = 4;
+  HUKAM = 5;
+}
+
+enum CasinoFloor {
+  FLOOR_UNSPECIFIED = 0;
+  VELVET_PARLOR = 1;
+  NEON_PIT = 2;
+  CRIMSON_PENTHOUSE = 3;
+}
+
+enum HoldemStreet {
+  STREET_UNSPECIFIED = 0;
+  PREFLOP = 1;
+  FLOP = 2;
+  TURN = 3;
+  RIVER = 4;
+}
+
+enum TableActionType {
+  TABLE_ACTION_UNSPECIFIED = 0;
+  PEEK_CARDS = 1;
+  CALL_BLIND = 2;
+  RAISE_BLIND = 3;
+  CHAAL = 4;
+  RAISE_CHAAL = 5;
+  PACK_FOLD = 6;
+  REQUEST_SIDESHOW = 7;
+  RESPOND_SIDESHOW = 8;
+  SHOW = 9;
+  SET_CLIENT_SEED = 10;
+  CHECK = 11;
+  CALL = 12;
+  BET = 13;
+  RAISE = 14;
+  ALL_IN = 15;
+  BJ_HIT = 16;
+  BJ_STAND = 17;
+  BJ_DOUBLE_DOWN = 18;
+  BJ_SPLIT = 19;
+  BJ_INSURANCE = 20;
+  BJ_DECLINE_INSURANCE = 21;
+  BJ_PLACE_BET = 22;
+  ROULETTE_PLACE_BET = 23;
+  ROULETTE_CLEAR_BETS = 24;
+  ROULETTE_SPIN = 25;
+}
+
+enum RouletteBetType {
+  ROULETTE_BET_UNSPECIFIED = 0;
+  STRAIGHT = 1;
+  SPLIT = 2;
+  STREET = 3;
+  CORNER = 4;
+  RED = 5;
+  BLACK = 6;
+  ODD = 7;
+  EVEN = 8;
+  DOZEN_1 = 9;
+  DOZEN_2 = 10;
+  DOZEN_3 = 11;
+  COLUMN_1 = 12;
+  COLUMN_2 = 13;
+  COLUMN_3 = 14;
+  LOW_1_18 = 15;
+  HIGH_19_36 = 16;
+}
+
+enum CosmeticSlot {
+  COSMETIC_SLOT_UNSPECIFIED = 0;
+  SUIT_JACKET = 1;
+  WRISTWEAR = 2;
+  JEWELRY_RING = 3;
+  TABLE_PROP = 4;
+  CARD_BACK = 5;
+}
+
+enum TableServiceItem {
+  TABLE_SERVICE_UNSPECIFIED = 0;
+  VINTAGE_CHAMPAGNE = 1;
+  ESPRESSO_CUP = 2;
+  HAVANA_CIGAR = 3;
+}
+
+enum MissionStatus {
+  MISSION_STATUS_UNSPECIFIED = 0;
+  MISSION_IN_PROGRESS = 1;
+  MISSION_COMPLETED = 2;
+  MISSION_CLAIMED = 3;
+}
+
+enum TeenPattiState {
+  STATE_UNSPECIFIED = 0;
+  IDLE = 1;
+  BOOT_COLLECTION = 2;
+  DEAL_3_CARDS = 3;
+  BETTING_LOOP = 4;
+  SIDESHOW_PENDING = 5;
+  SHOWDOWN = 6;
+  POT_SETTLEMENT = 7;
+}
+
+enum CardSuit {
+  SUIT_UNSPECIFIED = 0;
+  SPADES = 1;
+  HEARTS = 2;
+  DIAMONDS = 3;
+  CLUBS = 4;
+}
+
+enum CardRank {
+  RANK_UNSPECIFIED = 0;
+  RANK_2 = 2;
+  RANK_3 = 3;
+  RANK_4 = 4;
+  RANK_5 = 5;
+  RANK_6 = 6;
+  RANK_7 = 7;
+  RANK_8 = 8;
+  RANK_9 = 9;
+  RANK_10 = 10;
+  RANK_J = 11;
+  RANK_Q = 12;
+  RANK_K = 13;
+  RANK_A = 14;
+}
+
+enum SeatStatus {
+  SEAT_EMPTY = 0;
+  SEAT_WAITING = 1;
+  SEAT_ACTIVE = 2;
+  SEAT_FOLDED = 3;
+  SEAT_ALL_IN = 4;
+}
+
+enum RejectionCode {
+  REJECTION_UNSPECIFIED = 0;
+  MALFORMED_PACKET = 1;
+  UNAUTHENTICATED = 2;
+  TABLE_NOT_FOUND = 3;
+  SEAT_OCCUPIED = 4;
+  SEAT_OUT_OF_RANGE = 5;
+  ALREADY_SEATED = 6;
+  NOT_SEATED = 7;
+  NOT_YOUR_TURN = 8;
+  INVALID_STATE = 9;
+  INVALID_ACTION = 10;
+  INSUFFICIENT_CHIPS = 11;
+  BLIND_LIMIT_REACHED = 12;
+  SIDESHOW_NOT_ALLOWED = 13;
+  SHOW_NOT_ALLOWED = 14;
+  RATE_LIMITED = 15;
+  STALE_HAND = 16;
+  INVALID_INPUT = 17;
+  ALREADY_QUEUED = 18;
+  NOT_QUEUED = 19;
+  INSUFFICIENT_REPUTATION = 20;
+  LOBBY_PASS_EXHAUSTED = 21;
+  ROOM_NOT_FOUND = 22;
+  NOT_LOBBY_HOST = 23;
+  SPLIT_LIMIT_REACHED = 24;
+  INSURANCE_NOT_AVAILABLE = 25;
+  NO_SHARD_AVAILABLE = 26;
+}
+
+// ----------------------------------------------------------------------------
+// Client -> Server Intent Packets
+// ----------------------------------------------------------------------------
+
+message ReqSitAtSeat {
+  string table_id = 1;
+  uint32 seat_index = 2;
+  int64 buy_in_chips = 3;
+  string client_seed = 4;
+}
+
+message ReqTableAction {
+  string table_id = 1;
+  string hand_id = 2;
+  TableActionType action = 3;
+  int64 amount = 4;
+  bool accept_sideshow = 5;
+  string client_seed = 6;
+  uint32 hand_index = 7;
+  RouletteBetType roulette_bet_type = 8;
+  repeated uint32 roulette_numbers = 9;
+}
+
+message ReqLeaveSeat {
+  string table_id = 1;
+}
+
+message ReqSpectateTable {
+  string table_id = 1;
+}
+
+message ReqSyncTable {
+  string table_id = 1;
+}
+
+message ReqQueueTable {
+  string table_id = 1;
+  uint32 preferred_seat_index = 2;
+  bool has_preferred_seat = 3;
+}
+
+message ReqLeaveQueue {
+  string table_id = 1;
+}
+
+message ReqSyncFloor {
+  string room_code = 1;
+  string avatar_preset = 2;
+}
+
+message ReqFloorEmote {
+  string emote_code = 1;
+  string table_id = 2;
+  string message = 3;
+}
+
+message ReqShardHop {
+  GameType preferred_game_type = 1;
+  CasinoFloor target_floor = 2;
+}
+
+message ReqCreatePrivateLobby {
+  string lobby_name = 1;
+  TeenPattiVariant default_teen_patti_variant = 2;
+  int64 starting_stack = 3;
+  uint32 turn_timer_seconds = 4;
+  bool bots_enabled = 5;
+  bool use_vip_host_pass = 6;
+}
+
+message ReqJoinPrivateLobby {
+  string room_code = 1;
+}
+
+message ReqUpdateLobbyConfig {
+  string room_code = 1;
+  TeenPattiVariant teen_patti_variant = 2;
+  int64 starting_stack = 3;
+  uint32 turn_timer_seconds = 4;
+  bool bots_enabled = 5;
+  string table_id = 6;
+}
+
+message ReqSpectatorReaction {
+  string table_id = 1;
+  string reaction_code = 2;
+}
+
+message ReqEquipCosmetic {
+  CosmeticSlot slot = 1;
+  string item_id = 2;
+}
+
+message ReqClaimMission {
+  string mission_id = 1;
+}
+
+message ReqOrderTableService {
+  string table_id = 1;
+  TableServiceItem item = 2;
+}
+
+message ReqChangeFloor {
+  CasinoFloor target_floor = 1;
+}
+
+message ReqSlotSpin {
+  string machine_id = 1;
+  int64 bet_amount = 2;
+  bool use_free_spin = 3;
+  string client_seed = 4;
+}
+
+message ClientPacket {
+  string packet_id = 1;
+  ClientIntentType intent_type = 2;
+  int64 client_timestamp_ms = 3;
+  oneof payload {
+    ReqSitAtSeat req_sit_at_seat = 10;
+    ReqTableAction req_table_action = 11;
+    ReqLeaveSeat req_leave_seat = 12;
+    ReqSpectateTable req_spectate_table = 13;
+    ReqSyncTable req_sync_table = 14;
+    ReqQueueTable req_queue_table = 15;
+    ReqLeaveQueue req_leave_queue = 16;
+    ReqSyncFloor req_sync_floor = 17;
+    ReqFloorEmote req_floor_emote = 18;
+    ReqShardHop req_shard_hop = 19;
+    ReqCreatePrivateLobby req_create_private_lobby = 20;
+    ReqJoinPrivateLobby req_join_private_lobby = 21;
+    ReqUpdateLobbyConfig req_update_lobby_config = 22;
+    ReqSpectatorReaction req_spectator_reaction = 23;
+    ReqEquipCosmetic req_equip_cosmetic = 24;
+    ReqClaimMission req_claim_mission = 25;
+    ReqOrderTableService req_order_table_service = 26;
+    ReqChangeFloor req_change_floor = 27;
+    ReqSlotSpin req_slot_spin = 28;
+  }
+}
+
+// ----------------------------------------------------------------------------
+// Server -> Client Authoritative Packets
+// ----------------------------------------------------------------------------
+
+message Card {
+  CardRank rank = 1;
+  CardSuit suit = 2;
+  bool face_up = 3;
+}
+
+message SeatSeed {
+  uint32 seat_index = 1;
+  string player_id = 2;
+  string client_seed = 3;
+}
+
+message SeatSnapshot {
+  uint32 seat_index = 1;
+  string player_id = 2;
+  string display_name = 3;
+  SeatStatus status = 4;
+  int64 chips = 5;
+  int64 total_bet = 6;
+  bool is_seen = 7;
+  uint32 blind_turns_used = 8;
+  string client_seed = 9;
+  // Fog-of-War: masked (RANK_UNSPECIFIED / SUIT_UNSPECIFIED, face_up=false)
+  // unless viewer owns this seat AND is_seen=true, or table is in SHOWDOWN.
+  repeated Card cards = 10;
+  string hand_category = 11;
+  int64 round_bet = 12;
+  bool is_bot = 13;
+  string avatar_preset = 14;
+  string last_action = 15;
+}
+
+message SideshowSnapshot {
+  uint32 requester_seat_index = 1;
+  uint32 target_seat_index = 2;
+  int64 expires_at_ms = 3;
+}
+
+message ResActionAck {
+  string packet_id = 1;
+  string hand_id = 2;
+  TeenPattiState state = 3;
+}
+
+message ErrActionRejected {
+  string packet_id = 1;
+  RejectionCode code = 2;
+  string message = 3;
+}
+
+message EvtSeedCommitment {
+  string hand_id = 1;
+  uint64 nonce = 2;
+  string server_seed_hash = 3;
+  repeated SeatSeed seated_client_seeds = 4;
+}
+
+message EvtSeedReveal {
+  string hand_id = 1;
+  uint64 nonce = 2;
+  string server_seed = 3;
+  string server_seed_hash = 4;
+  string concatenated_client_seeds = 5;
+  repeated Card deck_order = 6;
+}
+
+message EvtTableSnapshot {
+  TeenPattiState state = 1;
+  string hand_id = 2;
+  uint64 nonce = 3;
+  int64 boot_amount = 4;
+  int64 pot = 5;
+  int64 current_blind_stake = 6;
+  int32 dealer_seat_index = 7;
+  int32 active_seat_index = 8;
+  int64 turn_expires_at_ms = 9;
+  int64 turn_remaining_ms = 10;
+  string server_seed_hash = 11;
+  repeated SeatSnapshot seats = 12;
+  SideshowSnapshot sideshow = 13;
+  uint32 spectator_count = 14;
+  uint32 max_seats = 15;
+  uint32 max_blind_turns = 16;
+  int64 max_blind_stake = 17;
+  GameType game_type = 18;
+  HoldemStreet street = 19;
+  repeated Card community_cards = 20;
+  int64 small_blind = 21;
+  int64 big_blind = 22;
+  int64 current_street_bet = 23;
+  int64 min_raise = 24;
+  int32 small_blind_seat_index = 25;
+  int32 big_blind_seat_index = 26;
+  string room_code = 27;
+  string dealer_status = 28;
+  TeenPattiVariant teen_patti_variant = 29;
+  Card hukam_wild_card = 30;
+  CasinoFloor floor = 31;
+  bool is_spectator_fog_of_war = 32;
+  repeated Card dealer_cards = 33;
+  uint32 winning_roulette_number = 34;
+}
+
+message EvtSideshowPrompt {
+  string hand_id = 1;
+  uint32 requester_seat_index = 2;
+  uint32 target_seat_index = 3;
+  int64 expires_at_ms = 4;
+}
+
+message EvtSideshowResolved {
+  string hand_id = 1;
+  uint32 requester_seat_index = 2;
+  uint32 target_seat_index = 3;
+  bool accepted = 4;
+  int32 winner_seat_index = 5;
+  int32 loser_seat_index = 6;
+  // Fog-of-War: ONLY populated for requester & target; empty for others.
+  repeated Card requester_cards = 7;
+  repeated Card target_cards = 8;
+}
+
+message PotAward {
+  uint32 pot_index = 1;
+  int64 amount = 2;
+  repeated uint32 winner_seat_indices = 3;
+}
+
+message ShowdownHand {
+  uint32 seat_index = 1;
+  string player_id = 2;
+  repeated Card cards = 3;
+  string hand_category = 4;
+  uint32 hand_score = 5;
+}
+
+message EvtPotSettlement {
+  string hand_id = 1;
+  repeated PotAward awards = 2;
+  repeated ShowdownHand showdown_hands = 3;
+  bool won_by_fold = 4;
+}
+
+message EvtEmoteBroadcast {
+  string hand_id = 1;
+  uint32 seat_index = 2;
+  string player_id = 3;
+  string display_name = 4;
+  string emote_code = 5;
+  string message = 6;
+  bool is_bot = 7;
+}
+
+message EvtQueueUpdate {
+  string table_id = 1;
+  repeated string queued_player_ids = 2;
+  int32 available_seat_index = 3;
+  string next_player_id = 4;
+  int64 pager_expires_at_ms = 5;
+  string recommended_shard_id = 6;
+}
+
+message FloorPlayerMeta {
+  string player_id = 1;
+  uint32 numeric_id = 2;
+  string display_name = 3;
+  string avatar_preset = 4;
+  bool is_bot = 5;
+  string badge = 6;
+}
+
+message FloorSeatOccupant {
+  uint32 seat_index = 1;
+  string player_id = 2;
+  string display_name = 3;
+  string avatar_preset = 4;
+  bool is_bot = 5;
+  uint32 numeric_id = 6;
+}
+
+message FloorTableSummary {
+  string table_id = 1;
+  GameType game_type = 2;
+  TeenPattiState state = 3;
+  HoldemStreet street = 4;
+  int64 pot = 5;
+  uint32 occupied_seats = 6;
+  uint32 max_seats = 7;
+  string dealer_status = 8;
+  repeated FloorSeatOccupant occupants = 9;
+}
+
+message EvtFloorState {
+  string room_code = 1;
+  uint32 assigned_numeric_id = 2;
+  bool bots_enabled = 3;
+  repeated FloorPlayerMeta players = 4;
+  repeated FloorTableSummary tables = 5;
+  CasinoFloor floor = 6;
+  string shard_id = 7;
+  bool is_private_lobby = 8;
+  uint32 free_weekly_passes_remaining = 9;
+  bool has_vip_host_pass = 10;
+}
+
+message EvtPrivateLobbyState {
+  string room_code = 1;
+  string host_player_id = 2;
+  string lobby_name = 3;
+  TeenPattiVariant default_teen_patti_variant = 4;
+  int64 starting_stack = 5;
+  uint32 turn_timer_seconds = 6;
+  bool bots_enabled = 7;
+  bool is_vip_unlimited = 8;
+  int64 expires_at_ms = 9;
+  uint32 free_weekly_passes_remaining = 10;
+}
+
+message EvtSpectatorReaction {
+  string table_id = 1;
+  string player_id = 2;
+  string display_name = 3;
+  string reaction_code = 4;
+}
+
+message EvtShardHopReady {
+  string target_shard_id = 1;
+  string target_table_id = 2;
+  GameType game_type = 3;
+  CasinoFloor floor = 4;
+}
+
+message EquippedCosmetic {
+  CosmeticSlot slot = 1;
+  string item_id = 2;
+}
+
+message EvtWardrobeState {
+  string player_id = 1;
+  repeated EquippedCosmetic equipped = 2;
+  repeated string unlocked_item_ids = 3;
+}
+
+message MissionProgress {
+  string mission_id = 1;
+  string title = 2;
+  string description = 3;
+  uint32 progress = 4;
+  uint32 target = 5;
+  int64 reward_chips = 6;
+  uint32 reward_prestige_xp = 7;
+  MissionStatus status = 8;
+}
+
+message EvtMissionsUpdate {
+  string player_id = 1;
+  repeated MissionProgress missions = 2;
+}
+
+message EvtTableServiceBroadcast {
+  string table_id = 1;
+  string buyer_player_id = 2;
+  string buyer_display_name = 3;
+  TableServiceItem item = 4;
+  int64 cost_chips = 5;
+  uint32 prestige_xp_awarded = 6;
+  int64 buff_expires_at_ms = 7;
+}
+
+message EvtSlotSpinResult {
+  string machine_id = 1;
+  string spin_id = 2;
+  repeated string reels = 3;
+  int64 bet_amount = 4;
+  int64 payout = 5;
+  bool is_jackpot = 6;
+  bool used_free_spin = 7;
+  uint32 free_spins_remaining = 8;
+  string server_seed_hash = 9;
+  string server_seed = 10;
+}
+
+message BlackjackHandSnapshot {
+  uint32 hand_index = 1;
+  repeated Card cards = 2;
+  uint32 best_total = 3;
+  bool is_soft = 4;
+  bool is_blackjack = 5;
+  bool is_busted = 6;
+  bool is_stood = 7;
+  bool is_doubled = 8;
+  int64 bet = 9;
+  int64 payout = 10;
+}
+
+message BlackjackSeatSnapshot {
+  uint32 seat_index = 1;
+  string player_id = 2;
+  string display_name = 3;
+  int64 chips = 4;
+  int64 insurance_bet = 5;
+  uint32 active_hand_index = 6;
+  repeated BlackjackHandSnapshot hands = 7;
+}
+
+message EvtBlackjackSnapshot {
+  string hand_id = 1;
+  string phase = 2;
+  int32 active_seat_index = 3;
+  uint32 active_hand_index = 4;
+  repeated Card dealer_cards = 5;
+  uint32 dealer_total = 6;
+  bool insurance_offered = 7;
+  uint32 shoe_cards_remaining = 8;
+  string server_seed_hash = 9;
+  repeated BlackjackSeatSnapshot seats = 10;
+}
+
+message RouletteBetEntry {
+  string player_id = 1;
+  RouletteBetType bet_type = 2;
+  repeated uint32 numbers = 3;
+  int64 amount = 4;
+  int64 payout = 5;
+}
+
+message EvtRouletteSnapshot {
+  string round_id = 1;
+  string phase = 2;
+  int64 betting_expires_at_ms = 3;
+  int32 winning_number = 4;
+  string winning_color = 5;
+  string server_seed_hash = 6;
+  repeated RouletteBetEntry bets = 7;
+}
+
+message ServerPacket {
+  uint64 sequence = 1;
+  int64 server_timestamp_ms = 2;
+  string table_id = 3;
+  oneof payload {
+    ResActionAck action_ack = 10;
+    ErrActionRejected action_rejected = 11;
+    EvtSeedCommitment seed_commitment = 12;
+    EvtSeedReveal seed_reveal = 13;
+    EvtTableSnapshot table_snapshot = 14;
+    EvtSideshowPrompt sideshow_prompt = 15;
+    EvtSideshowResolved sideshow_resolved = 16;
+    EvtPotSettlement pot_settlement = 17;
+    EvtEmoteBroadcast emote_broadcast = 18;
+    EvtQueueUpdate queue_update = 19;
+    EvtFloorState floor_state = 20;
+    EvtPrivateLobbyState private_lobby_state = 21;
+    EvtSpectatorReaction spectator_reaction = 22;
+    EvtShardHopReady shard_hop_ready = 23;
+    EvtWardrobeState wardrobe_state = 24;
+    EvtMissionsUpdate missions_update = 25;
+    EvtTableServiceBroadcast table_service_broadcast = 26;
+    EvtSlotSpinResult slot_spin_result = 27;
+    EvtBlackjackSnapshot blackjack_snapshot = 28;
+    EvtRouletteSnapshot roulette_snapshot = 29;
+  }
+}

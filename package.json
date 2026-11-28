@@ -1,0 +1,18 @@
+{
+  "name": "velvet-noir",
+  "private": true,
+  "version": "0.2.0",
+  "description": "Project Velvet Noir — Closed-Loop 2.5D Forensic Graphic Noir Social Casino (Next.js + Canvas/Three.js + Express + Socket.io + Memory/Redis)",
+  "scripts": {
+    "dev": "pnpm --filter @velvet-noir/web dev",
+    "dev:web": "pnpm --filter @velvet-noir/web dev",
+    "dev:server": "pnpm --filter @velvet-noir/server dev",
+    "start:server": "pnpm --filter @velvet-noir/server start",
+    "build": "pnpm --filter @velvet-noir/web build",
+    "build:proto": "pnpm --filter @velvet-noir/shared-protocol build:proto",
+    "assets:3d": "pnpm --filter @velvet-noir/web assets:3d",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test"
+  },
+  "packageManager": "pnpm@10.15.1+sha512.34e58c329b5553014ca8e8f4535997f96180a1d0f614339357449935350d924e22f8614682191264ec33d1462ac21561aff97f6bb18065351c162c7e8f6de67"
+}

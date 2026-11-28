@@ -1,0 +1,36 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: velvet-noir-postgres
+    environment:
+      POSTGRES_USER: velvet
+      POSTGRES_PASSWORD: velvet_noir_dev
+      POSTGRES_DB: velvet_noir
+    ports:
+      - "5432:5432"
+    volumes:
+      - velvet-noir-pg-data:/var/lib/postgresql/data
+      - ../../packages/db/drizzle:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U velvet -d velvet_noir"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: velvet-noir-redis
+    command: ["redis-server", "--appendonly", "yes", "--save", "60", "1"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - velvet-noir-redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  velvet-noir-pg-data:
+  velvet-noir-redis-data:
