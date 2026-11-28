@@ -22,3 +22,4 @@ coverage/
 # OS & tool artifacts
 .DS_Store
 .vercel/
+.vercel
