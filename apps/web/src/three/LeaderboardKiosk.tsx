@@ -1,24 +1,83 @@
 'use client';
 
 /** The High-Rollers board beside the elevator; clicking it opens the leaderboard. */
-import { useMemo } from 'react';
+import { useEffect, useMemo } from 'react';
 import * as THREE from 'three';
+import { fetchLeaderboard } from '../network/socketClient';
+import { useCasinoStore } from '../store/useCasinoStore';
 import { gold, UNIT_BOX, UNIT_CYLINDER, UNIT_PLANE } from './materials';
 import { RoomMood } from './roomMood';
-import { leaderboardTexture } from './textures';
+import { LeaderboardEntryTex, leaderboardTexture, paintLeaderboard } from './textures';
 import { LEADERBOARD } from './world/layout';
 
 export function LeaderboardKiosk({ mood }: { mood: RoomMood }) {
+  const isSolo = useCasinoStore((s) => s.isSoloMode);
+  const players = useCasinoStore((s) => s.lobby?.players);
+  const yourId = useCasinoStore((s) => s.lobby?.yourPlayerId);
+  const myChips = useCasinoStore((s) => s.chips);
+  const myLevel = useCasinoStore((s) => s.xpLevel);
+  const myName = useCasinoStore((s) => s.profile.displayName);
+
+  const texture = useMemo(() => leaderboardTexture(), []);
   const face = useMemo(
     () =>
       new THREE.MeshBasicMaterial({
-        map: leaderboardTexture(),
+        map: texture,
         // Pushed past 1.0 so the gilt lettering blooms.
         color: new THREE.Color(1.3, 1.3, 1.3),
         toneMapped: false,
       }),
-    []
+    [texture]
   );
+
+  useEffect(
+    () => () => {
+      texture.dispose();
+      face.dispose();
+    },
+    [texture, face]
+  );
+
+  useEffect(() => {
+    let alive = true;
+    const repaint = (rows?: readonly LeaderboardEntryTex[]) => {
+      const img = texture.image as HTMLCanvasElement | undefined;
+      const ctx = img?.getContext?.('2d');
+      if (!ctx) return;
+      paintLeaderboard(ctx, rows);
+      texture.needsUpdate = true;
+    };
+
+    if (isSolo && players) {
+      const soloRows: LeaderboardEntryTex[] = [
+        ...players
+          .filter((p) => p.playerId !== yourId)
+          .map((p, i) => ({
+            rank: i + 1,
+            displayName: p.displayName,
+            bankroll: 12_000 + (p.xpLevel ?? 2) * 3_500,
+            xpLevel: p.xpLevel ?? 2,
+          })),
+        { rank: 0, displayName: myName || 'You', bankroll: myChips, xpLevel: myLevel },
+      ]
+        .sort((a, b) => b.bankroll - a.bankroll)
+        .slice(0, 5)
+        .map((r, i) => ({ ...r, rank: i + 1 }));
+      repaint(soloRows);
+      return;
+    }
+
+    if (!isSolo) {
+      void fetchLeaderboard('bankroll', undefined, 5).then((rows) => {
+        if (!alive || !rows?.length) return;
+        repaint(rows);
+      });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [isSolo, players, yourId, myChips, myLevel, myName, texture]);
+
   const trim = gold(mood.accent);
   const height = LEADERBOARD.width * 1.25;
   return (

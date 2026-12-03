@@ -46,6 +46,7 @@ import type {
   PlayerActionPayload,
   PotSettlementEvent,
   SeatState,
+  SeedCommitmentEvent,
   SideshowRespondPayload,
   TableActionKind,
   TableChipEvent,
@@ -101,6 +102,7 @@ interface PokerLikeState {
   activeSeatIndex: number;
   turnExpiresAtMs: number;
   serverSeedHash: string;
+  nextServerSeedHash?: string;
   seats: PokerLikeSeat[];
   config: { tableId: string; maxSeats: number; minBuyIn: number; maxBuyIn: number };
 }
@@ -384,6 +386,48 @@ export class PokerLikeTableController<S extends PokerLikeState> extends BaseTabl
     return this.state.pot + this.state.seats.reduce((sum, s) => sum + s.chips, 0);
   }
 
+  /** Table stakes: chips can only be added between hands, never mid-hand. */
+  addSeatChips(playerId: string, amount: number): boolean {
+    const idx = this.seatIndexOf(playerId);
+    if (idx < 0 || this.isHandInProgress() || this.leaveAfterRound.has(playerId)) return false;
+    const next = structuredClone(this.state);
+    next.seats[idx].chips += amount;
+    this.state = next;
+    this.broadcastSnapshots();
+    this.scheduleAutoStart();
+    return true;
+  }
+
+  seatStack(playerId: string): number {
+    const idx = this.seatIndexOf(playerId);
+    return idx < 0 ? 0 : this.state.seats[idx].chips;
+  }
+
+  /**
+   * Publishes the hash sealing the NEXT hand's server seed. That seed is generated when the
+   * previous hand starts and is announced right then (and on every sit / spectate / hand end),
+   * so it is public before any client seed that hand will use can be submitted.
+   */
+  private upcomingCommitment(): SeedCommitmentEvent | null {
+    if (!this.state.nextServerSeedHash) return null;
+    return {
+      tableId: this.tableId,
+      handId: `${this.tableId}-next:${this.state.nonce + 1}`,
+      nonce: this.state.nonce + 1,
+      serverSeedHash: this.state.nextServerSeedHash,
+    };
+  }
+
+  private announceUpcomingCommitment(): void {
+    const c = this.upcomingCommitment();
+    if (c) this.toViewers('seed_commitment', c);
+  }
+
+  protected override sendUpcomingCommitment(playerId: string): void {
+    const c = this.upcomingCommitment();
+    if (c) this.deps.broadcaster.toPlayer(playerId, 'seed_commitment', c);
+  }
+
   // ---------- commands ----------
   sit(playerId: string, profile: SeatProfile, seatIndex: number, buyInChips: number, clientSeed: string): TableResult {
     const r = this.adapter.sit(this.state, playerId, profile.displayName, seatIndex, buyInChips, clientSeed, this.now());
@@ -391,6 +435,7 @@ export class PokerLikeTableController<S extends PokerLikeState> extends BaseTabl
     this.state = r.state;
     this.profiles.set(playerId, { ...profile });
     this.spectators.delete(playerId);
+    this.announceUpcomingCommitment();
     this.broadcastSnapshots();
     this.deps.onSeatingChanged();
     this.scheduleAutoStart();
@@ -607,6 +652,7 @@ export class PokerLikeTableController<S extends PokerLikeState> extends BaseTabl
       this.forgetPlayer(d.playerId);
     }
     this.vacateDepartedSeats();
+    this.announceUpcomingCommitment();
     this.afterChange();
     this.deps.onSeatingChanged();
   }
@@ -687,6 +733,8 @@ export class PokerLikeTableController<S extends PokerLikeState> extends BaseTabl
         nonce: c.nonce,
         serverSeedHash: c.serverSeedHash,
       });
+      // The hand just consumed the pre-committed seed; seal the following one immediately.
+      this.announceUpcomingCommitment();
     }
     if (effects.sideshowPrompt) {
       const p = effects.sideshowPrompt;
@@ -756,12 +804,33 @@ export class PokerLikeTableController<S extends PokerLikeState> extends BaseTabl
     }
     if (effects.seedReveal) {
       const sr = effects.seedReveal;
+      const seatClientSeeds: Array<{ seatIndex: number; playerId: string; clientSeed: string }> = [];
+      let raw = sr.concatenatedClientSeeds;
+      while (raw.length > 0) {
+        const c1 = raw.indexOf(':');
+        const c2 = c1 >= 0 ? raw.indexOf(':', c1 + 1) : -1;
+        if (c1 < 0 || c2 < 0) break;
+        const seatIndex = Number(raw.slice(0, c1));
+        const byteLen = Number(raw.slice(c1 + 1, c2));
+        if (!Number.isInteger(seatIndex) || !Number.isInteger(byteLen) || byteLen < 0) break;
+        const afterColon = Buffer.from(raw.slice(c2 + 1), 'utf8');
+        const seed = afterColon.subarray(0, byteLen).toString('utf8');
+        const seat = this.state.seats[seatIndex];
+        seatClientSeeds.push({
+          seatIndex,
+          playerId: seat && seat.playerId !== '' ? seat.playerId : `seat-${seatIndex}`,
+          clientSeed: seed,
+        });
+        const rest = afterColon.subarray(byteLen).toString('utf8');
+        raw = rest.startsWith('|') ? rest.slice(1) : rest;
+      }
       const payload = {
         tableId,
         handId: sr.handId,
         nonce: sr.nonce,
         serverSeed: sr.serverSeed,
         deckOrder: sr.deckOrder.map(toRevealedCardView),
+        seatClientSeeds,
       };
       const audience = new Set([...this.viewerIds(), ...this.seatedPlayerIds()]);
       for (const id of audience) this.deps.broadcaster.toPlayer(id, 'seed_reveal', payload);
@@ -860,7 +929,13 @@ export class PokerLikeTableController<S extends PokerLikeState> extends BaseTabl
     };
     const street = proj.street !== undefined ? STREET_NAMES[proj.street] : undefined;
     if (street) snapshot.street = street;
+    if (proj.hukamWildCard) snapshot.hukamWildCard = toCardView(proj.hukamWildCard, true);
     if (this.state.serverSeedHash) snapshot.serverSeedHash = this.state.serverSeedHash;
+    const upcoming = this.upcomingCommitment();
+    if (upcoming) {
+      snapshot.nextServerSeedHash = upcoming.serverSeedHash;
+      snapshot.nextNonce = upcoming.nonce;
+    }
     return this.decorateSnapshot(snapshot);
   }
 

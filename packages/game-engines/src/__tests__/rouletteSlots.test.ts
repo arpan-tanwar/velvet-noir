@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { RejectionCode, RouletteBetType } from '@velvet-noir/shared-protocol';
 import {
+  NOIR_REEL_STRIP,
   clearRouletteBets,
+  computeSlotsTheoreticalRtp,
   createInitialRouletteTable,
+  createSlotCommitment,
+  hashServerSeed,
   createSlotPlayerState,
   evaluateSlotPaytable,
   placeRouletteBet,
@@ -104,12 +108,59 @@ describe('Vintage 3-Reel Noir Slots Engine', () => {
     expect(p.freeSpinsRemaining).toBe(3);
   });
 
-  it('Monte Carlo: conserves chips and achieves realistic Noir Slots RTP across 5,000 spins', () => {
-    let p = createSlotPlayerState('p1', 1_000_000);
+  it('exact enumeration of all 32^3 reel stop combinations yields RTP strictly in [94%, 96.5%]', () => {
+    expect(NOIR_REEL_STRIP.length).toBe(32);
+    // Independent enumeration (does not rely on computeSlotsTheoreticalRtp)
+    let totalReturn = 0;
+    let combos = 0;
+    for (const a of NOIR_REEL_STRIP) {
+      for (const b of NOIR_REEL_STRIP) {
+        for (const c of NOIR_REEL_STRIP) {
+          totalReturn += evaluateSlotPaytable([a, b, c], 1).payout;
+          combos += 1;
+        }
+      }
+    }
+    const rtp = totalReturn / combos;
+    expect(combos).toBe(32_768);
+    expect(rtp).toBeGreaterThan(0.94);
+    expect(rtp).toBeLessThan(0.965);
+    expect(rtp).toBeCloseTo(0.95245, 4);
+    expect(computeSlotsTheoreticalRtp()).toEqual({ combinations: 32_768, totalReturn, rtp });
+  });
+
+  it('pre-commits the server seed hash before the spin and reveals the matching seed', () => {
+    const commitment = createSlotCommitment();
+    expect(hashServerSeed(commitment.serverSeed)).toBe(commitment.serverSeedHash);
+    const p = createSlotPlayerState('p1', 1000);
+    const a = spinNoirSlots('slot-1', p, 10, false, 'client', Date.now(), commitment);
+    const b = spinNoirSlots('slot-1', p, 10, false, 'client', Date.now(), commitment);
+    expect(a.ok && b.ok).toBe(true);
+    if (!a.ok || !b.ok) return;
+    expect(a.value.result.serverSeedHash).toBe(commitment.serverSeedHash);
+    expect(a.value.result.serverSeed).toBe(commitment.serverSeed);
+    // Same committed seed + client seed + nonce => identical reels (reproducible/verifiable)
+    expect(a.value.result.reels).toEqual(b.value.result.reels);
+
+    const tampered = spinNoirSlots('slot-1', p, 10, false, 'client', Date.now(), {
+      serverSeed: commitment.serverSeed,
+      serverSeedHash: '0'.repeat(64),
+    });
+    expect(tampered.ok).toBe(false);
+    if (!tampered.ok) expect(tampered.code).toBe(RejectionCode.INVALID_INPUT);
+  });
+
+  it('conserves chips across 2,000 deterministically seeded spins', () => {
+    const now = Date.UTC(2026, 10, 26, 12, 0, 0);
+    let p = createSlotPlayerState('p1', 1_000_000, now);
     let totalWagered = 0;
     let totalPayout = 0;
-    for (let i = 0; i < 5000; i++) {
-      const res = spinNoirSlots('slot-1', p, 100, false, `seed-${i}`);
+    for (let i = 0; i < 2000; i++) {
+      const serverSeed = hashServerSeed(`fixed-seed-${i}`);
+      const res = spinNoirSlots('slot-1', p, 100, false, `seed-${i}`, now, {
+        serverSeed,
+        serverSeedHash: hashServerSeed(serverSeed),
+      });
       expect(res.ok).toBe(true);
       if (res.ok) {
         totalWagered += 100;
@@ -118,8 +169,9 @@ describe('Vintage 3-Reel Noir Slots Engine', () => {
       }
     }
     expect(p.chips).toBe(1_000_000 - totalWagered + totalPayout);
+    // Fully deterministic seeds: bound is loose only as a sanity check on the sampler.
     const rtp = totalPayout / totalWagered;
-    expect(rtp).toBeGreaterThan(0.75);
-    expect(rtp).toBeLessThan(1.25);
+    expect(rtp).toBeGreaterThan(0.7);
+    expect(rtp).toBeLessThan(1.2);
   });
 });

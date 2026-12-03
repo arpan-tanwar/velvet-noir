@@ -1,5 +1,4 @@
 /** What clicking (or pressing E on) a thing in the 3D hall does. */
-import { noirAudio } from '../audio/noirAudio';
 import { uiStore } from '../store/uiStore';
 import { casinoStore } from '../store/useCasinoStore';
 import { firstOpenSeat, InteractionTarget } from './world/layout';
@@ -7,15 +6,35 @@ import { firstOpenSeat, InteractionTarget } from './world/layout';
 export function interact(target: InteractionTarget, store = casinoStore): void {
   const state = store.getState();
   if (!state.lobby || state.table || state.pendingSit || state.seatIntent) return;
+  const ui = uiStore.getState();
 
-  if (target.kind === 'bar' || target.kind === 'elevator' || target.kind === 'leaderboard') {
-    uiStore.getState().openPanel(target.kind);
-    return;
+  switch (target.kind) {
+    case 'bar':
+    case 'elevator':
+    case 'leaderboard':
+    case 'baccarat':
+    case 'dice':
+    case 'hilo':
+    case 'wheel':
+      ui.openPanel(target.kind);
+      return;
+    case 'stage':
+      // The show panel: who is playing, tips and applause. Never the music toggle.
+      ui.openPanel('show');
+      return;
+    case 'lounge': {
+      if (!target.spotId) return;
+      if (state.myLoungeSpotId === target.spotId) return;
+      if (state.myLoungeSpotId) state.leaveLounge();
+      ui.setHovered(null);
+      state.sitLounge(target.spotId);
+      if (target.spotId.startsWith('show-seat')) ui.setWatchingShow(true);
+      return;
+    }
+    default:
+      break;
   }
-  if (target.kind === 'stage') {
-    noirAudio.toggle();
-    return;
-  }
+
   const table = state.lobby.tables.find((t) => t.tableId === target.tableId);
   if (!table) return;
   if (target.kind === 'slot') {
@@ -23,7 +42,7 @@ export function interact(target: InteractionTarget, store = casinoStore): void {
     state.openSlot(table.tableId);
     return;
   }
-  uiStore.getState().setHovered(null);
+  ui.setHovered(null);
   if (table.gameType === 'roulette') {
     state.openRoulette(table.tableId);
     return;

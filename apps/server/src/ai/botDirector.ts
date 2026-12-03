@@ -64,6 +64,8 @@ export interface BotDirectorDeps {
   scheduler: Scheduler;
   getTable: (tableId: string) => BaseTableController | undefined;
   config: BotDirectorConfig;
+  /** True while a chair is held for a human who is waiting for it. */
+  isSeatReserved?: (tableId: string, seatIndex: number) => boolean;
   rng?: Rng;
   logger?: Pick<Console, 'warn' | 'error'>;
   banter?: Partial<BanterConfig>;
@@ -114,7 +116,13 @@ export class BotDirector {
     const now = this.deps.scheduler.now();
     const last = this.lastBanterAt.get(table.tableId);
     if (last !== undefined && now - last < this.banter.cooldownMs) return null;
-    const line = pickBanter(this.profileOf(botId, table), trigger, this.banter.rng, this.banter.chance);
+    const line = pickBanter(
+      this.profileOf(botId, table),
+      trigger,
+      this.banter.rng,
+      this.banter.chance,
+      this.bots.get(botId)?.regular.slug
+    );
     if (!line) return null;
     this.lastBanterAt.set(table.tableId, now);
     this.deps.emitChat(table, botId, line);
@@ -186,7 +194,9 @@ export class BotDirector {
     if (bots.length >= target) return;
 
     const snap = table.snapshotFor(null);
-    const freeSeats = snap.seats.filter((s) => s.status === 'EMPTY' && s.playerId === null).map((s) => s.seatIndex);
+    const freeSeats = snap.seats
+      .filter((s) => s.status === 'EMPTY' && s.playerId === null && !this.deps.isSeatReserved?.(table.tableId, s.seatIndex))
+      .map((s) => s.seatIndex);
     const usedSlugs = new Set(bots.map((b) => this.bots.get(b)?.regular.slug));
     const candidates = this.shuffle(HOUSE_REGULARS.filter((r) => !usedSlugs.has(r.slug)));
     let added = 0;
@@ -315,11 +325,16 @@ export class BotDirector {
           pot: snap.pot,
           opponents: Math.max(1, opponents),
           currentStake: snap.currentStake,
+          variant: snap.teenPattiVariant,
+          hukamWildCard: snap.hukamWildCard,
         },
         profile,
         this.rng
       );
     } else if (table.gameType === 'poker') {
+      const totalSeats = snap.seats.length || 1;
+      const distFromDealer = (prompt.seatIndex - snap.dealerSeatIndex + totalSeats) % totalSeats;
+      const inPosition = distFromDealer === 0 || distFromDealer >= Math.ceil(totalSeats / 2);
       decision = decideHoldem(
         {
           validActions: prompt.validActions,
@@ -333,6 +348,7 @@ export class BotDirector {
           maxBet: prompt.maxBet,
           bigBlind: snap.minBet,
           opponents: Math.max(1, opponents),
+          inPosition,
         },
         profile,
         this.rng

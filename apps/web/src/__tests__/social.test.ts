@@ -48,7 +48,7 @@ describe('table talk and glasses', () => {
     const { net, store } = joined();
     store.getState().toastGlass();
     expect(net.sent.some((s) => s.event === 'toast_glass')).toBe(false);
-    store.setState({ myDrink: 'gold-champagne' });
+    store.setState({ myDrink: { drinkId: 'gold-champagne', sipsLeft: 5, expiresAt: Date.now() + 60_000 } });
     store.getState().toastGlass();
     expect(net.last('toast_glass').payload).toMatchObject({ roomCode: 'PUBLIC-1' });
     const seq = store.getState().lastToast!.seq;

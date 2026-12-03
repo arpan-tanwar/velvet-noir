@@ -1,11 +1,13 @@
 'use client';
 
-import type { TableActionKind } from '@velvet-noir/shared-events';
-import { Ref, useEffect } from 'react';
+import type { GameKind, PotSettlementEvent, TableActionKind } from '@velvet-noir/shared-events';
+import { Ref, useCallback, useEffect, useRef, useState } from 'react';
 import { GAME_LABEL } from '../canvas/floorLayout';
 import { CHIP_VALUES } from '../canvas/spriteAtlas';
 import { heldDrink } from '../lib/cosmetics';
 import { describeHand } from '../lib/handHelper';
+import { ROOM_DEALERS } from '../lib/storyArc';
+import { pollGamepadButtons } from '../lib/useGamepad';
 import {
   activeSnapshot,
   activeTableSummary,
@@ -22,12 +24,89 @@ import type { CasinoState } from '../store/types';
 import { uiStore, useUiStore } from '../store/uiStore';
 import { casinoStore, useCasinoStore } from '../store/useCasinoStore';
 import { Preset, Stake } from './BetControls';
+import { EmoteTray } from './EmoteTray';
 import { formatChips, humanPhase } from './format';
-import { RouletteHud } from './RouletteHud';
 import { ShieldIcon } from './icons';
+import { requestStandUp } from './leave';
+import { useMediaQuery } from './Modal';
+import { RouletteHud, watchingWheel } from './RouletteHud';
+import { SlotControls } from './SlotControls';
+import { TableStatus } from './TableStatus';
 import { TurnTimer } from './TurnTimer';
 
-const wholeState = (s: CasinoState) => s;
+/** Subscribes only to table-relevant slices so latency, chat, and floor walks never re-render the table tray. */
+function useTableHudState(): CasinoState {
+  const cached = useRef<CasinoState | null>(null);
+  const selector = useCallback((s: CasinoState): CasinoState => {
+    const prev = cached.current;
+    const tid = s.table?.tableId;
+    if (
+      prev &&
+      prev.table === s.table &&
+      prev.lobby?.tables === s.lobby?.tables &&
+      (tid ? prev.snapshots[tid] === s.snapshots[tid] : prev.snapshots === s.snapshots) &&
+      prev.chips === s.chips &&
+      prev.walletChips === s.walletChips &&
+      prev.stagedBet === s.stagedBet &&
+      prev.turnPrompt === s.turnPrompt &&
+      prev.sideshowPrompt === s.sideshowPrompt &&
+      prev.actionPending === s.actionPending &&
+      prev.roulette === s.roulette &&
+      prev.slot === s.slot &&
+      prev.settlement === s.settlement &&
+      prev.dealt === s.dealt &&
+      prev.waitlist === s.waitlist &&
+      prev.reservedSeat === s.reservedSeat &&
+      prev.myDrink === s.myDrink &&
+      prev.equippedCosmetics === s.equippedCosmetics &&
+      prev.freeSpinsRemaining === s.freeSpinsRemaining
+    ) {
+      return prev;
+    }
+    cached.current = s;
+    return s;
+  }, []);
+  return useCasinoStore(selector);
+}
+
+const COACH_KEY = 'vn.coachSeen';
+const COACH_TIPS: Partial<Record<GameKind, string>> = {
+  poker: 'Keys: F Fold · C Check/Call · R Bet/Raise · A All-In · 1–5 Stake · Space Deal',
+  'teen-patti': 'Blind plays half stake for up to 4 turns; P peeks. Keys: F Fold · C Chaal/Blind · R Raise · A Show',
+  blackjack: 'Beat 21; natural pays 3:2. Keys: H Hit · S Stand · D Double · P Split · Space Deal/Bet',
+  roulette: 'Tap spots to lay chips, then Spin. Keys: 1–5 Stake Size · R Rebet',
+  slots: 'Press Spin or Space to pull the lever. Match three across the brass payline.',
+};
+/** The same advice for thumbs, with no keyboard to speak of. */
+const TOUCH_TIPS: Partial<Record<GameKind, string>> = {
+  poker: 'Set your stake with the chips, then tap Fold, Check, Call or Raise.',
+  'teen-patti': 'Blind plays half stake for up to 4 turns; tap Peek to see your cards, then Chaal, Raise or Show.',
+  blackjack: 'Beat 21; natural pays 3:2. Tap Hit, Stand, Double or Split.',
+  roulette: 'Tap a chip, tap spots to lay it, then Spin.',
+  slots: 'Tap Spin to pull the lever. Match three across the brass payline.',
+};
+
+const PHASE_WORDS: Readonly<Record<string, string>> = {
+  BETTING_LOOP: 'live hand',
+  POT_SETTLEMENT: 'settled',
+  DEAL_CARDS: 'dealing',
+  DEALER_TURN: 'dealer turn',
+  INSURANCE: 'insurance',
+  SIDESHOW_PENDING: 'sideshow',
+};
+const phaseWords = (phase: string): string => PHASE_WORDS[phase] ?? humanPhase(phase).toLowerCase();
+
+const titleCase = (text: string): string =>
+  text.toLowerCase().replace(/(^|\s)\S/g, (c) => c.toUpperCase());
+
+function readCoachSeen(): Partial<Record<GameKind, boolean>> {
+  try {
+    const raw = window.localStorage.getItem(COACH_KEY);
+    return raw ? (JSON.parse(raw) as Partial<Record<GameKind, boolean>>) : {};
+  } catch {
+    return {};
+  }
+}
 
 export const DEALER_TIP = 25;
 
@@ -46,6 +125,7 @@ const WEIGHT: Partial<Record<TableActionKind, Weight>> = {
   RAISE_BLIND: 'strong',
   BJ_STAND: 'strong',
   FOLD: 'danger',
+  BJ_SURRENDER: 'danger',
 };
 // The main move sits rightmost, nearest the thumb and the eye.
 const RANK: Record<Weight, number> = { danger: 0, neutral: 1, strong: 2, primary: 3 };
@@ -63,6 +143,9 @@ function statusLine(state: CasinoState): string {
     }
     return freeSpinsRemaining > 0 ? `${freeSpinsRemaining} free spins waiting` : 'Pick a wager and spin';
   }
+  if (state.reservedSeat && state.reservedSeat.tableId === state.table?.tableId) {
+    return `Seat ${state.reservedSeat.seatIndex + 1} is held for you. You sit when this hand ends.`;
+  }
   if (state.table?.mode === 'spectating') {
     return `Watching with ${snapshot?.spectatorCount ?? 1} at the rail. Hidden cards stay hidden.`;
   }
@@ -74,9 +157,15 @@ function statusLine(state: CasinoState): string {
     return `Table limits ${formatChips(summary.minBet)}–${formatChips(summary.maxBet)}`;
   }
   if (summary.gameType === 'poker' && prompt) {
+    const toCall = Math.max(0, (snapshot?.currentStake ?? 0) - (mySeat(state)?.roundBet ?? 0));
+    if (toCall > 0) {
+      return prompt.validActions.includes('RAISE') || prompt.validActions.includes('BET')
+        ? `Call ${formatChips(toCall)}, or raise ${formatChips(prompt.minBet)}–${formatChips(prompt.maxBet)}`
+        : `Call ${formatChips(toCall)}, or fold`;
+    }
     return `Your turn. Raise between ${formatChips(prompt.minBet)} and ${formatChips(prompt.maxBet)}`;
   }
-  if (summary.gameType === 'teen-patti' && snapshot) {
+  if (summary.gameType === 'teen-patti' && snapshot && (snapshot.phase ?? 'IDLE') !== 'IDLE' && snapshot.currentStake > 0) {
     return `Stake ${formatChips(snapshot.currentStake)}, playing ${mySeat(state)?.isSeen ? 'seen' : 'blind'}`;
   }
   return prompt ? 'Your turn' : 'Awaiting the dealer';
@@ -111,6 +200,7 @@ export function HandHelper({ state }: { state: CasinoState }) {
         holeCards,
         communityCards: snapshot?.communityCards,
         variant: snapshot?.teenPattiVariant ?? summary.teenPattiVariant,
+        hukamWildCard: snapshot?.hukamWildCard,
       })
     : null;
   const text = !on
@@ -130,24 +220,76 @@ export function HandHelper({ state }: { state: CasinoState }) {
   );
 }
 
-/** Toast, tip, sit out and the waitlist: the table's social row. */
-function TableExtras({ state }: { state: CasinoState }) {
+/** Toast, tip, sit out, hand log and the waitlist: the table's social row. */
+function TableExtras({
+  state,
+  history,
+  coach,
+  touch,
+}: {
+  state: CasinoState;
+  history: readonly PotSettlementEvent[];
+  /** Small screens keep the house tip behind a `?` until asked. */
+  coach?: { open: boolean; toggle: () => void };
+  touch: boolean;
+}) {
+  const [emoting, setEmoting] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
   const summary = activeTableSummary(state)!;
   const mode = state.table!.mode;
-  if (mode === 'slot') return null;
   const seat = mySeat(state);
   const drink = heldDrink(seat?.activeDrink ?? state.myDrink, state.equippedCosmetics);
   const full = summary.gameType !== 'roulette' && summary.occupiedSeats >= summary.maxSeats;
   const queued = state.waitlist[summary.tableId] === true;
   return (
     <div className="tablehud__extras" role="group" aria-label="Table extras">
-      <HandHelper state={state} />
-      {drink && (
-        <button type="button" className="btn btn--small" onClick={() => casinoStore.getState().toastGlass()}>
-          Toast (T)
+      {coach && (
+        <button
+          type="button"
+          className="pill coachtoggle"
+          aria-label="How to play"
+          aria-expanded={coach.open}
+          onClick={coach.toggle}
+        >
+          ?
         </button>
       )}
-      {mode !== 'spectating' && (
+      <HandHelper state={state} />
+      {history.length > 0 && (
+        <button
+          type="button"
+          className="btn btn--small"
+          aria-expanded={logOpen}
+          onClick={() => setLogOpen((v) => !v)}
+        >
+          {`Log (${history.length})`}
+        </button>
+      )}
+      {logOpen && history.length > 0 && (
+        <ul className="tablelog" aria-label="Recent table hands">
+          {history.slice(0, 6).map((h) => {
+            const total = h.awards.reduce((n, a) => n + a.amount, 0);
+            const label = h.wonByFold ? 'Uncontested' : (h.awards[0]?.winningRankName ?? 'Settled');
+            return (
+              <li key={h.handId}>
+                <span>{label}</span>
+                <strong>{total > 0 ? formatChips(total) : 'Push'}</strong>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {state.myDrink && (
+        <button type="button" className="btn btn--small" onClick={() => casinoStore.getState().sipDrink()}>
+          Sip ({state.myDrink.sipsLeft})
+        </button>
+      )}
+      {drink && (
+        <button type="button" className="btn btn--small" onClick={() => casinoStore.getState().toastGlass()}>
+          {touch ? 'Toast' : 'Toast (T)'}
+        </button>
+      )}
+      {(mode === 'seated' || mode === 'roulette') && (
         <button
           type="button"
           className="btn btn--small"
@@ -166,7 +308,7 @@ function TableExtras({ state }: { state: CasinoState }) {
           {seat?.isSittingOut ? 'Sitting out — return' : 'Sit Out'}
         </button>
       )}
-      {mode === 'spectating' && (full || queued) && (
+      {mode === 'spectating' && !state.reservedSeat && (full || queued) && (
         <button
           type="button"
           className="btn btn--small btn--primary"
@@ -176,48 +318,15 @@ function TableExtras({ state }: { state: CasinoState }) {
           {queued ? 'Leave the queue' : 'Queue for Seat'}
         </button>
       )}
-    </div>
-  );
-}
-
-function SlotControls({ state }: { state: CasinoState }) {
-  const summary = activeTableSummary(state)!;
-  const { slot, stagedBet, chips, freeSpinsRemaining } = state;
-  const bet = stagedBet || summary.minBet;
-  const busy = slot.spinning;
-  const cap = Math.min(chips, summary.maxBet > 0 ? summary.maxBet : chips);
-
-  return (
-    <div className="tablehud__row">
-      <Stake
-        budget={cap}
-        disabled={busy}
-        amount={bet}
-        presets={[
-          { label: 'Min', amount: summary.minBet },
-          { label: 'Max', amount: cap },
-        ]}
-      />
-      <div className="tablehud__actions">
-        {freeSpinsRemaining > 0 && (
-          <button
-            type="button"
-            className="btn btn--strong"
-            disabled={busy}
-            onClick={() => casinoStore.getState().spinSlot(true)}
-          >
-            Free spin ({freeSpinsRemaining})
-          </button>
-        )}
-        <button
-          type="button"
-          className="btn btn--primary btn--lead"
-          disabled={busy || bet <= 0 || bet > chips}
-          onClick={() => casinoStore.getState().spinSlot(false)}
-        >
-          Spin
-        </button>
-      </div>
+      <button
+        type="button"
+        className="btn btn--small"
+        aria-expanded={emoting}
+        onClick={() => setEmoting((v) => !v)}
+      >
+        Emotes
+      </button>
+      {emoting && <EmoteTray className="emotes emotes--inline" onSent={() => setEmoting(false)} />}
     </div>
   );
 }
@@ -303,6 +412,9 @@ function CardControls({ state }: { state: CasinoState }) {
             Deal
           </button>
         )}
+        {moves.length === 0 && !dealable && bettingWindow && state.stagedBet === 0 && (
+          <p className="tablehud__waiting">Pick a chip or Min to place your bet</p>
+        )}
         {moves.length === 0 && !dealable && !bettingWindow && (
           <p className="tablehud__waiting">
             {state.actionPending
@@ -318,30 +430,119 @@ function CardControls({ state }: { state: CasinoState }) {
 }
 
 export function TableHud({ rootRef }: { rootRef: Ref<HTMLElement> }) {
-  const state = useCasinoStore(wholeState);
+  const state = useTableHudState();
   const summary = activeTableSummary(state);
   const snapshot = activeSnapshot(state);
   const prompt = currentPrompt(state);
   const mode = state.table?.mode;
+  /** Small screens and the roulette tray keep the courtesies folded away. */
+  const [more, setMore] = useState(false);
+  const [coachDismissed, setCoachDismissed] = useState<Partial<Record<GameKind, boolean>>>(() =>
+    typeof window === 'undefined' ? {} : readCoachSeen()
+  );
+  const [history, setHistory] = useState<PotSettlementEvent[]>([]);
+  const touch = useMediaQuery('(pointer: coarse)');
+  const narrow = useMediaQuery('(max-width: 759px)');
+  const [coachOpen, setCoachOpen] = useState(false);
+  useEffect(() => setCoachOpen(false), [summary?.tableId]);
+  const padButtons = useRef<boolean[]>([]);
 
   useEffect(() => {
+    const settled = state.settlement;
+    if (!settled || settled.tableId !== summary?.tableId) return;
+    setHistory((prev) => (prev[0]?.handId === settled.handId ? prev : [settled, ...prev.slice(0, 11)]));
+  }, [state.settlement, summary?.tableId]);
+
+  useEffect(() => {
+    const dispatchMove = (prefs: readonly TableActionKind[]): boolean => {
+      const s = casinoStore.getState();
+      const valid = currentPrompt(s)?.validActions ?? tableControls(s).filter((c) => c.enabled).map((c) => c.action);
+      for (const act of prefs) {
+        if (valid.includes(act)) {
+          s.playerAction(act);
+          return true;
+        }
+      }
+      return false;
+    };
+
     const onKey = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || event.repeat) return;
+      const ui = uiStore.getState();
+      if (ui.panel !== null || ui.confirmLeaveOpen) return;
       const target = event.target as HTMLElement | null;
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
+
       const index = Number(event.key) - 1;
-      if (index >= 0 && index < CHIP_VALUES.length) {
+      if (index >= 0 && index < CHIP_VALUES.length && event.key >= '1' && event.key <= '5') {
         casinoStore.getState().addChip(CHIP_VALUES[index]);
+        return;
+      }
+      const s = casinoStore.getState();
+      const curSummary = activeTableSummary(s);
+      if (!curSummary) return;
+      const k = event.key.toLowerCase();
+
+      if (event.code === 'Space') {
+        if (canDeal(s)) {
+          event.preventDefault();
+          s.dealCards();
+        } else if (curSummary.gameType === 'blackjack' && wagering(s).open && s.stagedBet >= curSummary.minBet) {
+          event.preventDefault();
+          s.placeBet(s.stagedBet);
+        } else if (s.table?.mode === 'slot' && !s.slot.spinning) {
+          event.preventDefault();
+          s.spinSlot();
+        }
+        return;
+      }
+      if (k === 'f') dispatchMove(['FOLD']);
+      else if (k === 'c') dispatchMove(['CALL', 'CHECK', 'CHAAL', 'CALL_BLIND']);
+      else if (k === 'r') dispatchMove(['RAISE', 'BET', 'RAISE_CHAAL', 'RAISE_BLIND']);
+      else if (k === 'a') dispatchMove(['ALL_IN', 'SHOW']);
+      else if (k === 'p') dispatchMove(['PEEK', 'BJ_SPLIT']);
+      else if (k === 'h') dispatchMove(['BJ_HIT']);
+      else if (k === 's') dispatchMove(['BJ_STAND', 'REQUEST_SIDESHOW']);
+      else if (k === 'u') dispatchMove(['BJ_SURRENDER']);
+      else if (k === 'd') {
+        if (!dispatchMove(['BJ_DOUBLE']) && canDeal(s)) s.dealCards();
       }
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    const padTimer = window.setInterval(() => {
+      const ui = uiStore.getState();
+      if (ui.panel !== null || ui.confirmLeaveOpen) return;
+      pollGamepadButtons(padButtons.current, (btn) => {
+        const s = casinoStore.getState();
+        if (btn === 0) {
+          if (canDeal(s)) s.dealCards();
+          else dispatchMove(['CALL', 'CHECK', 'CHAAL', 'CALL_BLIND', 'BJ_HIT']);
+        } else if (btn === 1) {
+          // Never stands me up: a stray B with nothing to fold or stand on does nothing.
+          dispatchMove(['FOLD', 'BJ_STAND']);
+        } else if (btn === 2) {
+          dispatchMove(['PEEK', 'BJ_SPLIT', 'SHOW']);
+        } else if (btn === 3) {
+          dispatchMove(['RAISE', 'BET', 'RAISE_CHAAL', 'BJ_DOUBLE']);
+        } else if (btn === 5) {
+          s.addChip(CHIP_VALUES[1]);
+        } else if (btn === 4) {
+          s.addChip(CHIP_VALUES[0]);
+        }
+      });
+    }, 60);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      window.clearInterval(padTimer);
+    };
   }, []);
 
   if (!summary) return null;
 
   const leaveLabel =
-    mode === 'seated' ? 'Stand up' : mode === 'spectating' ? 'Leave rail' : 'Walk away';
+    mode === 'seated' ? 'Stand up' : state.reservedSeat ? 'Give up seat' : mode === 'spectating' ? 'Leave rail' : 'Walk away';
   const roulette = summary.gameType === 'roulette';
+  const watching = roulette && watchingWheel(state);
   const variant =
     summary.gameType === 'teen-patti'
       ? (snapshot?.teenPattiVariant ?? summary.teenPattiVariant)
@@ -351,18 +552,32 @@ export function TableHud({ rootRef }: { rootRef: Ref<HTMLElement> }) {
     (s) => s.seatIndex === snapshot.activeSeatIndex
   )?.displayName;
   const phase =
-    mode === 'slot' ? '' : humanPhase(snapshot?.phase ?? summary.phase).toLowerCase();
+    mode === 'slot' ? '' : phaseWords(snapshot?.phase ?? summary.phase);
+  const hukamRanks: Record<number, string> = { 11: 'J', 12: 'Q', 13: 'K', 14: 'A' };
+  const hukamLabel = snapshot?.hukamWildCard
+    ? `Hukam: ${hukamRanks[snapshot.hukamWildCard.rank] ?? String(snapshot.hukamWildCard.rank)} wild`
+    : '';
+  const dealer = ROOM_DEALERS[summary.gameType];
   const detail = [
-    GAME_LABEL[summary.gameType].toLowerCase(),
+    titleCase(GAME_LABEL[summary.gameType]),
+    dealer ? `Dealt by ${dealer.name}` : '',
     variant && variant !== 'CLASSIC' ? variant : '',
+    hukamLabel,
     phase,
     snapshot?.street?.toLowerCase(),
   ]
     .filter(Boolean)
     .join(' · ');
+  const tip =
+    mode === 'seated' ? (touch ? TOUCH_TIPS : COACH_TIPS)[summary.gameType] : undefined;
+  const showTip = tip && (narrow ? coachOpen : !coachDismissed[summary.gameType]);
 
   return (
-    <section className="tablehud" aria-label={`${summary.label} controls`} ref={rootRef}>
+    <section
+      className={`tablehud tablehud--${summary.gameType}${watching ? ' tablehud--watch' : ''}${more ? ' tablehud--more' : ''}`}
+      aria-label={`${summary.label} controls`}
+      ref={rootRef}
+    >
       {mode !== 'slot' && (!roulette || expiresAtMs > 0) && (
         <TurnTimer
           expiresAtMs={expiresAtMs}
@@ -388,13 +603,48 @@ export function TableHud({ rootRef }: { rootRef: Ref<HTMLElement> }) {
         {mode !== 'spectating' && <FairBadge />}
         <button
           type="button"
+          className="btn btn--small tablehud__more"
+          aria-expanded={more}
+          onClick={() => setMore((v) => !v)}
+        >
+          {more ? 'Less' : 'More'}
+        </button>
+        <button
+          type="button"
           className="btn btn--small"
-          onClick={() => casinoStore.getState().leaveTable()}
+          onClick={requestStandUp}
         >
           {leaveLabel}
         </button>
       </div>
-      <TableExtras state={state} />
+      <TableStatus key={summary.tableId} state={state} />
+      <TableExtras
+        state={state}
+        history={history}
+        touch={touch}
+        coach={narrow && tip ? { open: coachOpen, toggle: () => setCoachOpen((v) => !v) } : undefined}
+      />
+      {showTip && (
+        <div className="coachtip" role="note">
+          <span>{tip}</span>
+          <button
+            type="button"
+            className="link"
+            onClick={() => {
+              const next = { ...coachDismissed, [summary.gameType]: true };
+              setCoachDismissed(next);
+              setCoachOpen(false);
+              try {
+                window.localStorage.setItem(COACH_KEY, JSON.stringify(next));
+              } catch {
+                // ignore storage errors
+              }
+            }}
+          >
+            Got it
+          </button>
+        </div>
+      )}
       {roulette ? (
         <RouletteHud state={state} />
       ) : mode === 'slot' ? (

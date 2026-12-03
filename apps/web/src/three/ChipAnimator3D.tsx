@@ -24,7 +24,8 @@ const LINGER_MS = 260;
 export function createChipDirector(
   tables: () => readonly TablePlacement[],
   initial: CasinoState,
-  onFlights: (tableId: string, kind: 'bet' | 'award') => void = () => undefined
+  /** `seatIndex` is the seat that bet, or the seat being paid. */
+  onFlights: (tableId: string, kind: 'bet' | 'award', seatIndex: number) => void = () => undefined
 ) {
   let lastSeq = latestSeq(initial.recentChipEvents);
   let lastSettlement = initial.settlement;
@@ -40,7 +41,7 @@ export function createChipDirector(
         flights.push(
           ...planChipFlights(`e${event.seq}`, seat.stack, table.pot, event.amount, nowMs)
         );
-        onFlights(table.tableId, 'bet');
+        onFlights(table.tableId, 'bet', event.seatIndex);
       }
       const settlement = state.settlement;
       if (settlement && settlement !== lastSettlement) {
@@ -55,10 +56,11 @@ export function createChipDirector(
                 table!.pot,
                 seat.stack,
                 award.amount / award.winnerSeats.length,
-                nowMs + 300
+                nowMs + 300,
+                'award'
               )
             );
-            onFlights(table!.tableId, 'award');
+            onFlights(table!.tableId, 'award', index);
           }
         }
       }
@@ -75,6 +77,16 @@ export function createChipDirector(
   };
 }
 
+/** True when `seatIndex` at `tableId` is the local player's own chair. */
+export function isMySeat(state: CasinoState, tableId: string, seatIndex: number): boolean {
+  const me = state.lobby?.yourPlayerId;
+  if (state.table?.tableId === tableId && state.table.mode === 'seated' && state.table.seatIndex === seatIndex) {
+    return true;
+  }
+  const seat = state.snapshots[tableId]?.seats?.find((s) => s.seatIndex === seatIndex);
+  return Boolean(me && seat?.playerId === me);
+}
+
 export function ChipAnimator3D({ tables }: { tables: readonly TablePlacement[] }) {
   const group = useRef<THREE.Group>(null);
   const tablesRef = useRef(tables);
@@ -85,9 +97,16 @@ export function ChipAnimator3D({ tables }: { tables: readonly TablePlacement[] }
     const created = createChipDirector(
       () => tablesRef.current,
       casinoStore.getState(),
-      (tableId, kind) => {
-        if (casinoStore.getState().table?.tableId !== tableId) return;
-        noirAudio.play(kind === 'bet' ? 'chip' : 'win');
+      (tableId, kind, seatIndex) => {
+        const state = casinoStore.getState();
+        if (state.table?.tableId !== tableId) return;
+        if (kind === 'bet') {
+          noirAudio.play('chip');
+          return;
+        }
+        // The win jingle is mine alone: never for chips sliding to an opponent.
+        if (isMySeat(state, tableId, seatIndex)) noirAudio.play('win');
+        else noirAudio.play('chip');
       }
     );
     director.current = created;

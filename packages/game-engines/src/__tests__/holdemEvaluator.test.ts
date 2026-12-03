@@ -183,5 +183,7 @@ describe('Texas Holdem 7-Card Bitboard Evaluator', () => {
     expect(counts[HoldemHandCategory.TWO_PAIR]).toBe(123552);
     expect(counts[HoldemHandCategory.ONE_PAIR]).toBe(1_098_240);
     expect(counts[HoldemHandCategory.HIGH_CARD]).toBe(1_302_540);
-  });
+    // Exhaustive (deterministic) enumeration: generous timeout so CPU contention under
+    // parallel workers can never flake it.
+  }, 60_000);
 });

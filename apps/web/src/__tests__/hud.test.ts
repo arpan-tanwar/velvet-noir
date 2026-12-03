@@ -2,6 +2,9 @@ import { createElement as h } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { BarMenuModal } from '../components/BarMenuModal';
+import { isMidHand } from '../components/leave';
+import { ShowModal } from '../components/ShowModal';
+import { handTotalLabel } from '../components/TableStatus';
 import { fairEvidence } from '../components/FairVerifierModal';
 import { FloorBar } from '../components/FloorBar';
 import { TableHud } from '../components/TableHud';
@@ -75,12 +78,163 @@ describe('HUD rendering', () => {
     expect(html).toContain('role="progressbar"');
   });
 
-  it('shows mission progress, rewards and the wardrobe', () => {
+  it('shows mission progress and rewards, without a second wardrobe', () => {
     const html = renderToStaticMarkup(h(MissionsDrawer));
     expect(html).toContain('High Roller');
     expect(html).toContain('25%');
     expect(html).toContain('onyx card back');
-    expect(html).toContain('gold cufflinks');
+    expect(html).toContain('Career');
+    expect(html).not.toContain('gold cufflinks');
+    expect(html).not.toContain('Claim Reward');
+  });
+
+  it('splits daily contracts from career and offers a claim only when one is owed', () => {
+    const base = casinoStore.getState().missions[0]!;
+    casinoStore.setState({
+      missions: [
+        { ...base, id: 'daily:2026-11-30:spins', title: 'Tonight', completed: true },
+        { ...base, id: 'paid', title: 'Old news', completed: true, claimed: true },
+        base,
+      ],
+    });
+    const html = renderToStaticMarkup(h(MissionsDrawer));
+    expect(html).toContain('Daily contracts');
+    expect(html.match(/>Claim Reward</g)).toHaveLength(1);
+    expect(html).toContain('Paid');
+    // The badge counts what can be claimed, not what is merely unfinished.
+    const top = renderToStaticMarkup(h(TopHud, { rootRef: () => undefined }));
+    expect(top).toContain('aria-label="1 ready to claim"');
+  });
+
+  it('keeps standing, the glass and the band in sight', () => {
+    casinoStore.setState({
+      vipTier: 'gold',
+      myDrink: { drinkId: 'midnight-absinthe', sipsLeft: 2, expiresAt: Date.now() + 60_000 },
+      stageShow: {
+        actId: 'act-1',
+        title: 'Rain on Fifth Avenue',
+        artist: 'The Midnight Quartet',
+        genre: 'Noir jazz',
+        phase: 'ENCORE',
+        soloInstrument: 'sax',
+        bpm: 74,
+        startedAt: 0,
+        endsAt: 0,
+        applauseCount: 3,
+        totalTips: 125,
+        topTipperName: null,
+      },
+    });
+    const html = renderToStaticMarkup(h(TopHud, { rootRef: () => undefined }));
+    for (const text of [
+      'Gold VIP',
+      'Midnight Absinthe',
+      '2 of 3 sips left',
+      '>Sip<',
+      '>Toast<',
+      'The Midnight Quartet',
+      'Encore',
+      '>Watch<',
+    ]) {
+      expect(html).toContain(text);
+    }
+    const show = renderToStaticMarkup(h(ShowModal));
+    for (const text of ['Take a Show Seat', 'Applaud', 'Tip the Band', '>500<', 'Saxophone']) {
+      expect(show).toContain(text);
+    }
+    casinoStore.setState({ myLoungeSpotId: 'show-seat-1' });
+    const dock = renderToStaticMarkup(h(FloorBar));
+    for (const text of ['Show seat', 'Stand Up', 'Sip Drink', 'Applaud', 'Tip Band']) {
+      expect(dock).toContain(text);
+    }
+  });
+
+  it('keeps stack, pot and the price of a call on the table, with blackjack totals', () => {
+    const seat = {
+      seatIndex: 0,
+      playerId: 'me',
+      displayName: 'Me',
+      avatarPreset: 'inspector',
+      status: 'ACTIVE' as const,
+      chips: 1_840,
+      roundBet: 20,
+      totalBet: 40,
+      isSeen: false,
+      blindTurnsUsed: 0,
+      cards: [{ suit: 'hearts' as const, rank: 14 as const, faceUp: true }],
+    };
+    const snapshot = {
+      handId: 'h1',
+      phase: 'BETTING_LOOP' as const,
+      pot: 260,
+      sidePots: [],
+      dealerSeatIndex: 1,
+      activeSeatIndex: 0,
+      turnExpiresAtMs: 0,
+      communityCards: [],
+      spectatorCount: 0,
+      isSpectator: false,
+      minBet: 20,
+      maxBet: 500,
+      currentStake: 80,
+    };
+    casinoStore.setState({
+      table: { tableId: 'pk', mode: 'seated', seatIndex: 0 },
+      snapshots: { pk: { ...snapshot, tableId: 'pk', gameType: 'poker', seats: [seat] } },
+    });
+    const poker = renderToStaticMarkup(h(TableHud, { rootRef: () => undefined }));
+    for (const text of ['Your Table Stack', '1,840', '>Pot<', '260', 'To Call', '>60<', 'Add Chips']) {
+      expect(poker).toContain(text);
+    }
+    expect(isMidHand(casinoStore.getState())).toBe(true);
+
+    casinoStore.setState({
+      table: { tableId: 'bj', mode: 'seated', seatIndex: 0 },
+      snapshots: {
+        bj: {
+          ...snapshot,
+          tableId: 'bj',
+          gameType: 'blackjack',
+          seats: [
+            {
+              ...seat,
+              blackjackHands: [
+                {
+                  handIndex: 0,
+                  cards: seat.cards,
+                  bestTotal: 17,
+                  isSoft: true,
+                  isBlackjack: false,
+                  isBusted: false,
+                  isStood: false,
+                  isDoubled: false,
+                  bet: 40,
+                  payout: 0,
+                },
+              ],
+            },
+          ],
+        },
+      },
+      turnPrompt: {
+        tableId: 'bj',
+        handId: 'h1',
+        seatIndex: 0,
+        validActions: ['BJ_HIT', 'BJ_STAND', 'BJ_SURRENDER'],
+        minBet: 20,
+        maxBet: 500,
+        expiresAtMs: Date.now() + 20_000,
+      },
+    });
+    const blackjack = renderToStaticMarkup(h(TableHud, { rootRef: () => undefined }));
+    expect(blackjack).toContain('Soft 17');
+    expect(blackjack).toContain('>Surrender<');
+    expect(handTotalLabel({ bestTotal: 21, isSoft: true, isBlackjack: true, isBusted: false })).toBe(
+      'BLACKJACK'
+    );
+    expect(handTotalLabel({ bestTotal: 24, isSoft: false, isBlackjack: false, isBusted: true })).toBe(
+      'BUST 24'
+    );
   });
 
   it('marks locked and unlocked floors and lists the bar menu', () => {
@@ -100,6 +254,9 @@ describe('HUD rendering', () => {
     expect(html).toContain('0/6 seated');
     expect(html).toContain('Emotes');
     expect(html).not.toContain('Applause');
+    for (const name of ['Baccarat', 'Noir Dice', 'Cashier', 'Daily Wheel', 'Jazz Show', 'Rules']) {
+      expect(html).toContain(name);
+    }
   });
 
   it('shows only the moves that are legal now, with bet presets and folded proof', () => {

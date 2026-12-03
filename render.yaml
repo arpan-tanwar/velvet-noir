@@ -1,3 +1,16 @@
+# Render Blueprint: Velvet Noir authoritative game server (Express + Socket.io).
+# The Next.js web client deploys separately (e.g. Vercel) with NEXT_PUBLIC_SERVER_URL
+# pointing at this service's public URL.
+#
+# Persistence:
+#   - DATABASE_URL (PostgreSQL) holds accounts, wallets, XP, VIP passes, daily-wheel state
+#     and session-token hashes. Without it the server falls back to memory and EVERYTHING
+#     is lost on each deploy / restart (a loud warning is logged in production).
+#   - Apply packages/db/drizzle/*.sql in order to the database before first boot.
+#   - REDIS_URL (optional) holds live wallets, lobby state and provably-fair seed
+#     commitments. Keep ONE instance: tables and hands in play live in the server process.
+#   - STRICT_PERSISTENCE=1 makes startup FAIL unless PostgreSQL is reachable. Leave it at
+#     "0" only for throwaway demo deploys.
 services:
   - type: web
     name: velvet-noir-server
@@ -9,11 +22,21 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
+      - key: NODE_VERSION
+        value: "22"
+      # Comma-separated list of allowed web origins, e.g.
+      # https://velvet-noir.vercel.app,https://www.example.com  ("*" allows any origin).
       - key: CORS_ORIGIN
-        value: "*"
-      - key: VELVET_NOIR_BOTS
-        value: "on"
+        sync: false
       - key: DATABASE_URL
         sync: false
       - key: REDIS_URL
         sync: false
+      - key: STRICT_PERSISTENCE
+        value: "1"
+      - key: VELVET_NOIR_BOTS
+        value: "on"
+      # Render terminates TLS in front of the service: trust one proxy hop so the
+      # account-recovery rate limiter sees real client IPs.
+      - key: TRUST_PROXY
+        value: "1"

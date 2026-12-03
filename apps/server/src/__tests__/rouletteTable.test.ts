@@ -1,7 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { hashServerSeed, isRouletteBetWinner, rouletteBetTypeFromName } from '@velvet-noir/game-engines';
 import type { CreatePrivateLobbyPayload, RouletteBetPayload, RouletteResultEvent } from '@velvet-noir/shared-events';
-import { ROULETTE_HISTORY_LENGTH } from '../state/tables/rouletteTable';
+import {
+  ROULETTE_CALL_COUNTDOWN_MS,
+  ROULETTE_HISTORY_LENGTH,
+  ROULETTE_SETTLE_DELAY_MS,
+} from '../state/tables/rouletteTable';
 import { createHarness, type Harness } from './helpers';
 
 const TABLE = 'PUBLIC-1:roulette-1';
@@ -23,8 +27,9 @@ async function placeOk(h: Harness, playerId: string, over: Partial<RouletteBetPa
 async function spinOk(h: Harness, playerId: string): Promise<RouletteResultEvent> {
   const r = await h.tableManager.rouletteSpin(playerId, { tableId: TABLE }, 'PUBLIC-1');
   if (!r.ok) throw new Error(`${r.code} ${r.message}`);
+  if (r.value.scheduled) throw new Error('spin was scheduled, not immediate');
   await h.settle();
-  return r.value;
+  return r.value.result;
 }
 
 describe('European Roulette table', () => {
@@ -104,7 +109,15 @@ describe('European Roulette table', () => {
 
     const wheel = h.tableManager.getRouletteTable(TABLE)!;
     const committed = wheel.state.serverSeedHash;
-    const result = await spinOk(h, 'p1');
+    // Other humans are at the wheel: p1's call starts the shared last-bets countdown
+    // instead of cutting p2 / the rail off.
+    const called = await h.tableManager.rouletteSpin('p1', { tableId: TABLE }, 'PUBLIC-1');
+    expect(called).toMatchObject({ ok: true, value: { scheduled: true, spinsAtMs: h.scheduler.now() + ROULETTE_CALL_COUNTDOWN_MS } });
+    expect(wheel.state.phase).toBe('BETTING');
+    h.scheduler.advance(ROULETTE_CALL_COUNTDOWN_MS);
+    await h.settle();
+    const result = h.broadcaster.lastForPlayer('p1', 'roulette_result')!;
+    expect(result).toBeDefined();
     expect(result.serverSeedHash).toBe(committed);
     expect(hashServerSeed(result.serverSeed)).toBe(committed);
     expect(result.winningNumber).toBeGreaterThanOrEqual(0);
@@ -131,8 +144,10 @@ describe('European Roulette table', () => {
     expect(settled.phase).toBe('POT_SETTLEMENT');
     expect(settled.rouletteHistory).toEqual([{ number: result.winningNumber, color: result.winningColor }]);
 
-    // The next round opens after the settlement delay with a fresh commitment.
-    h.scheduler.advance(1_000);
+    // The next round opens after the (ball-animation aligned) settlement delay with a fresh commitment.
+    h.scheduler.advance(ROULETTE_SETTLE_DELAY_MS - 1);
+    expect(h.broadcaster.lastForPlayer('rail', 'table_snapshot')!.phase).toBe('POT_SETTLEMENT');
+    h.scheduler.advance(1);
     const next = h.broadcaster.lastForPlayer('rail', 'table_snapshot')!;
     expect(next).toMatchObject({ phase: 'BETTING', pot: 0, rouletteBets: [] });
     expect(next.handId).not.toBe(result.roundId);
@@ -147,7 +162,7 @@ describe('European Roulette table', () => {
     for (let i = 0; i < 14; i++) {
       await placeOk(h, 'p1', { betType: 'EVEN', amount: 10 });
       numbers.unshift((await spinOk(h, 'p1')).winningNumber);
-      h.scheduler.advance(1_000);
+      h.scheduler.advance(ROULETTE_SETTLE_DELAY_MS);
     }
     const snap = h.tableManager.getRouletteTable(TABLE)!.snapshotFor('p1');
     expect(snap.rouletteHistory).toHaveLength(ROULETTE_HISTORY_LENGTH);

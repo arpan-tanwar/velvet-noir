@@ -3,10 +3,13 @@
 /** Candlelit booths and bistro tables beside the bar and the jazz stage. */
 import { useFrame } from '@react-three/fiber';
 import * as THREE from 'three';
+import { useCasinoStore } from '../store/useCasinoStore';
+import { DrinkGlass } from './drinks';
 import { Instances, Placement } from './instancing';
 import { gold, MAT, standard, TINTED, UNIT_CYLINDER, UNIT_RING } from './materials';
 import { RoomMood } from './roomMood';
-import { LOUNGE } from './world/layout';
+import { GOLD, NoirFigure, Plate, SpeechBubble } from './primitives';
+import { LOUNGE, loungeSeat, SHOW_TABLES } from './world/layout';
 
 /** An arc of banquette centred on local -z, standing on y = 0. */
 function banquette(inner: number, outer: number, height: number): THREE.ExtrudeGeometry {
@@ -77,6 +80,17 @@ const PARTS = (() => {
       });
     }
   });
+  // The little round tables in front of the show seats.
+  SHOW_TABLES.forEach(({ x, z }) => {
+    tops.push({ position: [x, 0.72, z], scale: [0.3, 0.04, 0.3] });
+    rims.push({ position: [x, 0.72, z], rotation: [Math.PI / 2, 0, 0], scale: 0.305 });
+    stems.push(
+      { position: [x, 0.36, z], scale: [0.035, 0.7, 0.035] },
+      { position: [x, 0.02, z], scale: [0.2, 0.035, 0.2] }
+    );
+    candles.push({ position: [x, 0.78, z], scale: [0.022, 0.08, 0.022] });
+    flames.push({ position: [x, 0.845, z] });
+  });
   return { seats, backs, plinths, piping, tops, rims, stems, candles, flames, glasses, drinks };
 })();
 
@@ -100,6 +114,60 @@ export function Lounge({ mood }: { mood: RoomMood }) {
       <Instances geometry={FLAME} material={FLAME_MATERIAL} items={PARTS.flames} />
       <Instances geometry={UNIT_CYLINDER} material={TINTED.liquid} items={PARTS.drinks} />
       <Instances geometry={UNIT_CYLINDER} material={MAT.glass} items={PARTS.glasses} />
+    </group>
+  );
+}
+
+/** Other guests sitting in booths, at bistro tables, on bar stools and in show seats. */
+export function LoungeSitters() {
+  const occupancy = useCasinoStore((s) => s.loungeOccupancy);
+  const players = useCasinoStore((s) => s.lobby?.players);
+  const myId = useCasinoStore((s) => s.lobby?.yourPlayerId);
+  const bubbles = useCasinoStore((s) => s.bubbles);
+  // Seated at a card table, far lounge plates only land among the corner buttons.
+  const seatedAtTable = useCasinoStore((s) => s.table?.mode === 'seated');
+  return (
+    <group name="lounge:sitters">
+      {Object.values(occupancy).map((spot) => {
+        const seat = loungeSeat(spot.spotId);
+        if (!seat || !spot.playerId || spot.playerId === myId) return null;
+        const player = players?.find((p) => p.playerId === spot.playerId);
+        const bubble = bubbles[spot.playerId];
+        // Banquettes sit lower than stools.
+        const drop = seat.kind === 'booth' ? -0.16 : 0;
+        return (
+          <group key={spot.spotId}>
+            <group position={[seat.x, drop, seat.z]} rotation={[0, seat.yaw, 0]}>
+              <NoirFigure
+                preset={player?.avatarPreset ?? 'inspector'}
+                bot={Boolean(player?.isBot)}
+                seated
+                reach={seat.kind === 'show' || seat.kind === 'bar' ? 0.15 : 0.6}
+                phase={seat.x}
+                seed={spot.playerId}
+                cosmetics={player?.equippedCosmetics}
+                rightHand={
+                  player?.heldDrinkId ? (
+                    <group position={[0, -0.02, -0.04]} rotation={[0.15, 0, 0]} scale={0.9}>
+                      <DrinkGlass drink={player.heldDrinkId} />
+                    </group>
+                  ) : undefined
+                }
+              />
+            </group>
+            <Plate
+              visible={!seatedAtTable}
+              lines={[
+                { text: player?.displayName ?? spot.displayName ?? 'Guest', size: 30, serif: true },
+                { text: seat.kind === 'show' ? 'ENJOYING THE SHOW' : 'IN THE LOUNGE', color: GOLD, size: 20 },
+              ]}
+              position={[seat.x, 1.82 + drop, seat.z]}
+              width={0.6}
+            />
+            {bubble && <SpeechBubble key={bubble.id} text={bubble.text} position={[seat.x, 2.05 + drop, seat.z]} width={0.7} />}
+          </group>
+        );
+      })}
     </group>
   );
 }

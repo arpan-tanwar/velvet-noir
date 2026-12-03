@@ -1,5 +1,12 @@
 import { DEALER_TIP_RULES, DEFAULT_ROOM_TIER, stakeScaleForTier } from '@velvet-noir/db';
-import { spinNoirSlots, teenPattiVariantFromName, type SlotPlayerState } from '@velvet-noir/game-engines';
+import {
+  createSlotCommitment,
+  sanitizeClientSeed,
+  spinNoirSlots,
+  teenPattiVariantFromName,
+  type SlotCommitment,
+  type SlotPlayerState,
+} from '@velvet-noir/game-engines';
 import type {
   BarDrinkId,
   ChatMessageEvent,
@@ -10,7 +17,7 @@ import type {
   PlayerActionPayload,
   QueueForSeatPayload,
   RouletteBetPayload,
-  RouletteResultEvent,
+  RouletteRebetPayload,
   RouletteSpinPayload,
   SideshowRespondPayload,
   SitAtSeatPayload,
@@ -18,6 +25,7 @@ import type {
   SlotSpinResultEvent,
   SpectateTablePayload,
   TableSnapshotEvent,
+  TableRebuyPayload,
   TableSummary,
   TipDealerPayload,
   ToggleSitOutPayload,
@@ -50,7 +58,9 @@ import { createHoldemController, createTeenPattiController } from './tables/poke
 import {
   ROULETTE_LIMITS,
   ROULETTE_MIN_BETTING_WINDOW_MS,
+  ROULETTE_SETTLE_DELAY_MS,
   RouletteTableController,
+  type RouletteSpinOutcome,
 } from './tables/rouletteTable';
 
 export { BaseTableController } from './tables/baseTable';
@@ -145,6 +155,14 @@ export class SlotMachine {
   }
 }
 
+export interface OpenRoundGame {
+  /** Chips from the global wallet riding on the player's open round. */
+  globalStake(playerId: string): number;
+  /** Closes the round in the player's favour (they left). */
+  settle(playerId: string): Promise<void>;
+  settleAll(): Promise<void>;
+}
+
 export interface SeatRef {
   tableId: string;
   roomCode: string;
@@ -179,10 +197,19 @@ export class TableManager {
   /** FIFO seat queue per table. */
   private readonly waitlists = new Map<string, string[]>();
   /** Outstanding seat offer per table (to the head of its queue). */
+  /** playerId -> a chair held until the House Regular in it finishes the hand. */
+  private openRounds: OpenRoundGame | null = null;
+  private readonly reservations = new Map<
+    string,
+    { profile: SeatProfile; payload: SitAtSeatPayload; roomCode: string | undefined }
+  >();
   private readonly seatOffers = new Map<string, { playerId: string; seatIndex: number; expiresAtMs: number; handle: TimerHandle }>();
   /** Bar drink each player is holding (shown on their seat / avatar). */
   private readonly activeDrinks = new Map<string, BarDrinkId>();
   private readonly graceTimers = new Map<string, { handle: TimerHandle; expiresAtMs: number }>();
+  /** Pre-committed slot server seeds, keyed `${machineId}|${playerId}` (hash published before the spin). */
+  private readonly slotCommitments = new Map<string, SlotCommitment>();
+  private shutDown = false;
   private readonly walletMutex = new KeyedMutex();
   private readonly pending = new Set<Promise<unknown>>();
   public readonly options: TableManagerOptions;
@@ -207,6 +234,7 @@ export class TableManager {
       ? new BotDirector({
           scheduler: deps.scheduler,
           getTable: (id) => this.tables.get(id),
+          isSeatReserved: (tableId, seatIndex) => this.reservationHolder(tableId, seatIndex) !== undefined,
           config: botConfig,
           ...(deps.botRng ? { rng: deps.botRng } : {}),
           ...(deps.logger ? { logger: deps.logger } : {}),
@@ -218,6 +246,10 @@ export class TableManager {
           emitChat: (table, botId, message) => this.emitBotChat(table, botId, message),
         })
       : null;
+    // Wheel / shop / VIP / mission claims share this player's global-wallet lock.
+    deps.progression?.bindWalletLock((playerId, fn) => this.runWallet(GLOBAL_WALLET_SCOPE, playerId, fn));
+    // Track chips seated on global-wallet tables for wallet balance checks.
+    deps.progression?.bindSeatedChips((playerId) => this.globalChipsSeated(playerId));
   }
 
   get progression(): ProgressionService | undefined {
@@ -232,6 +264,11 @@ export class TableManager {
     this.pending.add(p);
     void p.finally(() => this.pending.delete(p)).catch(() => undefined);
     return p;
+  }
+
+  /** Serialises a wallet operation for `playerId` in `scope` (shared with every table / game). */
+  runWallet<T>(scope: string, playerId: string, fn: () => Promise<T>): Promise<T> {
+    return this.track(this.walletMutex.run(`${scope}:${playerId}`, fn));
   }
 
   /** Resolves once every in-flight wallet / persistence operation has settled. */
@@ -336,7 +373,8 @@ export class TableManager {
         maxBetsPerPlayer: ROULETTE_LIMITS.maxBetsPerPlayer,
         bettingWindowMs:
           timings.bettingWindowMs === null ? null : Math.max(timings.bettingWindowMs, ROULETTE_MIN_BETTING_WINDOW_MS),
-        settlementDelayMs: timings.settlementDelayMs,
+        settlementDelayMs: timings.rouletteSettlementDelayMs ?? ROULETTE_SETTLE_DELAY_MS,
+        ...(timings.rouletteCallCountdownMs !== undefined ? { callCountdownMs: timings.rouletteCallCountdownMs } : {}),
       }
     );
   }
@@ -370,7 +408,10 @@ export class TableManager {
         this.deps.onSeatingChanged?.(descriptor.roomCode);
         const table = this.tables.get(descriptor.tableId);
         if (table && this.bots) this.bots.scheduleMaintenance(table);
-        if (table) this.offerSeat(table);
+        if (table) {
+          this.scheduleReservations(table.tableId);
+          this.offerSeat(table);
+        }
       },
       onPersist: (snapshot) => this.persist(descriptor, snapshot),
       onSettlement: (info) => this.deps.progression?.onHandSettled(this.tableContext(descriptor), info),
@@ -518,7 +559,20 @@ export class TableManager {
     for (const r of this.rouletteTables.values()) {
       if (r.descriptor.walletScope === GLOBAL_WALLET_SCOPE) total += r.stakeOf(playerId);
     }
-    return total;
+    return total + (this.openRounds?.globalStake(playerId) ?? 0);
+  }
+
+  /** A wallet game with rounds that stay open between requests (Hi-Lo). */
+  bindOpenRounds(game: OpenRoundGame): void {
+    this.openRounds = game;
+  }
+
+  /** Account deletion: drops what is held in memory under this player's id. */
+  forgetPlayer(playerId: string): void {
+    for (const key of [...this.slotCommitments.keys()]) {
+      if (key.endsWith(`|${playerId}`)) this.slotCommitments.delete(key);
+    }
+    this.activeDrinks.delete(playerId);
   }
 
   spectatingOf(playerId: string): string[] {
@@ -560,14 +614,14 @@ export class TableManager {
     if (!Number.isSafeInteger(buyIn) || buyIn < table.minBuyIn || buyIn > table.maxBuyIn) {
       return reject('INVALID_INPUT', `Buy-in must be an integer within [${table.minBuyIn}, ${table.maxBuyIn}]`);
     }
+    const holder = this.reservationHolder(payload.tableId, payload.seatIndex);
+    if (holder && holder !== playerId) return reject('SEAT_OCCUPIED', 'That chair is reserved for another guest');
+    this.cancelReservation(playerId);
     // A House Regular gracefully gives up its seat for a human.
     const occupant = table.snapshotFor(null).seats[payload.seatIndex]?.playerId ?? null;
     if (occupant && isBotId(occupant) && this.bots) {
       if (!this.bots.retire(table, occupant)) {
-        return reject(
-          'SEAT_OCCUPIED',
-          'A House Regular is finishing this hand; the seat frees up as soon as the round ends'
-        );
+        return this.reserveSeat(table, playerId, profile, payload, roomCode);
       }
     }
     const profileWithLevel: SeatProfile = {
@@ -599,9 +653,87 @@ export class TableManager {
     );
   }
 
+  /** The seat this player is waiting on, if any. */
+  reservationOf(playerId: string): { tableId: string; seatIndex: number } | undefined {
+    return this.reservations.get(playerId)?.payload;
+  }
+
+  private reservationHolder(tableId: string, seatIndex: number): string | undefined {
+    for (const [id, r] of this.reservations) {
+      if (r.payload.tableId === tableId && r.payload.seatIndex === seatIndex) return id;
+    }
+    return undefined;
+  }
+
+  /** Holds the chair; the buy-in is only taken once the player is actually seated. */
+  private async reserveSeat(
+    table: BaseTableController,
+    playerId: string,
+    profile: SeatProfile,
+    payload: SitAtSeatPayload,
+    roomCode: string | undefined
+  ): Promise<TableResult> {
+    const balance = (await this.deps.store.getBalance(table.descriptor.walletScope, playerId)) ?? 0;
+    if (balance < payload.buyInChips) {
+      return reject('INSUFFICIENT_CHIPS', `Wallet balance ${balance} is below buy-in ${payload.buyInChips}`);
+    }
+    // Re-checked after the await: somebody else may have claimed the chair meanwhile.
+    const holder = this.reservationHolder(payload.tableId, payload.seatIndex);
+    if (holder && holder !== playerId) return reject('SEAT_OCCUPIED', 'That chair is reserved for another guest');
+    this.reservations.set(playerId, { profile, payload, roomCode });
+    table.addSpectator(playerId);
+    this.sendReservation(playerId, payload, 'waiting');
+    // The Regular may already have stood up during the balance read.
+    this.scheduleReservations(table.tableId);
+    return { ok: true, value: undefined };
+  }
+
+  private sendReservation(playerId: string, seat: SitAtSeatPayload, status: 'waiting' | 'seated' | 'cancelled', message?: string): void {
+    this.deps.broadcaster.toPlayer(playerId, 'seat_reserved', {
+      tableId: seat.tableId,
+      seatIndex: seat.seatIndex,
+      status,
+      ...(message ? { message } : {}),
+    });
+  }
+
+  private cancelReservation(playerId: string, tableId?: string): boolean {
+    const held = this.reservations.get(playerId);
+    if (!held || (tableId !== undefined && held.payload.tableId !== tableId)) return false;
+    this.reservations.delete(playerId);
+    this.sendReservation(playerId, held.payload, 'cancelled');
+    return true;
+  }
+
+  private scheduleReservations(tableId: string): void {
+    if (![...this.reservations.values()].some((r) => r.payload.tableId === tableId)) return;
+    // Deferred: seating changes are reported from inside the table's own state transitions.
+    this.deps.scheduler.setTimeout(() => this.seatReserved(tableId), 0);
+  }
+
+  private seatReserved(tableId: string): void {
+    const table = this.tables.get(tableId);
+    if (!table) return;
+    for (const [playerId, held] of [...this.reservations]) {
+      if (held.payload.tableId !== tableId) continue;
+      const seat = table.snapshotFor(null).seats[held.payload.seatIndex];
+      if (!seat || seat.playerId !== null) continue;
+      this.reservations.delete(playerId);
+      void this.track(
+        this.sit(playerId, held.profile, held.payload, held.roomCode).then((r) => {
+          if (r.ok) this.sendReservation(playerId, held.payload, 'seated');
+          else this.sendReservation(playerId, held.payload, 'cancelled', r.message);
+        })
+      );
+    }
+  }
+
   async leaveSeat(playerId: string, tableId: string, roomCode: string | undefined): Promise<TableResult<{ deferred: boolean }>> {
     const table = this.resolveTable(tableId, roomCode);
     if (!(table instanceof BaseTableController)) return table;
+    if (!table.isSeated(playerId) && this.cancelReservation(playerId, tableId)) {
+      return { ok: true, value: { deferred: false } };
+    }
     const r = table.leave(playerId);
     await this.idle();
     return r;
@@ -609,6 +741,8 @@ export class TableManager {
 
   /** Leaves every seat / spectator slot the player holds in a room (leave_lobby). */
   async leaveRoom(playerId: string, roomCode: string): Promise<void> {
+    this.cancelReservation(playerId);
+    await this.openRounds?.settle(playerId);
     for (const table of this.tablesInRoom(roomCode)) {
       table.removeSpectator(playerId);
       this.dequeue(table, playerId);
@@ -691,15 +825,27 @@ export class TableManager {
           lastFreeSpinResetDayUtc: profile.lastFreeSpinResetDayUtc,
           nonce: profile.slotNonce,
         };
+        // Provably fair: the server seed was committed (hash published via seed_commitment)
+        // before this spin request, so it cannot be chosen after seeing the client seed.
+        const commitKey = this.slotCommitKey(payload.machineId, playerId);
+        const commitment = this.slotCommitments.get(commitKey) ?? createSlotCommitment();
         const spin = spinNoirSlots(
           payload.machineId,
           slotState,
           payload.betAmount,
           payload.useFreeSpin,
           payload.clientSeed,
-          this.deps.scheduler.now()
+          this.deps.scheduler.now(),
+          commitment
         );
-        if (!spin.ok) return reject(mapRejection(spin.code), spin.message);
+        if (!spin.ok) {
+          // Keep an unused commitment for the next attempt.
+          this.slotCommitments.set(commitKey, commitment);
+          return reject(mapRejection(spin.code), spin.message);
+        }
+        // A seed is single-use: retire it and commit the next one.
+        const next = createSlotCommitment();
+        this.slotCommitments.set(commitKey, next);
         const newBalance = await store.adjustBalance(scope, playerId, spin.value.netChipDelta);
         await store.savePlayer({
           ...profile,
@@ -709,6 +855,8 @@ export class TableManager {
           lastSeenAtMs: this.deps.scheduler.now(),
         });
         const r = spin.value.result;
+        // Exactly the seed the engine mixed in (control characters stripped), so replays match.
+        const usedClientSeed = sanitizeClientSeed(payload.clientSeed, `slot-${playerId}`);
         return {
           ok: true,
           value: {
@@ -723,12 +871,15 @@ export class TableManager {
             newBalance,
             serverSeedHash: r.serverSeedHash,
             serverSeed: r.serverSeed,
+            clientSeed: usedClientSeed,
+            nonce: spin.value.player.nonce,
           },
         };
       })
     );
     if (result.ok) {
       this.deps.broadcaster.toPlayer(playerId, 'slot_spin_result', result.value);
+      this.emitSlotCommitment(playerId, payload.machineId, this.slotNonceAfter(result.value.spinId));
       this.syncWallet(scope, playerId, machine.descriptor);
       this.deps.progression?.onSlotSpin(
         playerId,
@@ -741,6 +892,48 @@ export class TableManager {
       );
     }
     return result;
+  }
+
+  private slotCommitKey(machineId: string, playerId: string): string {
+    return `${machineId}|${playerId}`;
+  }
+
+  /** Nonce the next spin will use, derived from a spin id `${machineId}-${nonce}`. */
+  private slotNonceAfter(spinId: string): number | undefined {
+    const m = /-(\d+)$/.exec(spinId);
+    return m ? Number(m[1]) + 1 : undefined;
+  }
+
+  /** The commitment (hash only) the player's next spin on `machineId` will use. */
+  slotCommitmentHash(playerId: string, machineId: string): string | undefined {
+    if (!this.slotMachines.has(machineId)) return undefined;
+    const key = this.slotCommitKey(machineId, playerId);
+    let c = this.slotCommitments.get(key);
+    if (!c) {
+      c = createSlotCommitment();
+      this.slotCommitments.set(key, c);
+    }
+    return c.serverSeedHash;
+  }
+
+  private emitSlotCommitment(playerId: string, machineId: string, nonce?: number): void {
+    const serverSeedHash = this.slotCommitmentHash(playerId, machineId);
+    if (!serverSeedHash) return;
+    this.deps.broadcaster.toPlayer(playerId, 'seed_commitment', {
+      tableId: machineId,
+      handId: `slot-next:${playerId}`,
+      nonce: nonce ?? 0,
+      serverSeedHash,
+    });
+  }
+
+  /** Publishes the next-spin seed commitment for every slot machine in a room (on join). */
+  async announceSlotCommitments(playerId: string, roomCode: string): Promise<void> {
+    const profile = await this.deps.store.getPlayer(playerId);
+    for (const m of this.slotMachines.values()) {
+      if (m.descriptor.roomCode !== roomCode) continue;
+      this.emitSlotCommitment(playerId, m.descriptor.tableId, (profile?.slotNonce ?? 0) + 1);
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -767,15 +960,94 @@ export class TableManager {
     return wheel.placeBet(playerId, displayName, payload);
   }
 
+  /**
+   * A bettor calls the spin: immediate when they are alone at the wheel, otherwise a
+   * shared "last bets" countdown starts (`value.scheduled === true`).
+   */
   async rouletteSpin(
     playerId: string,
     payload: RouletteSpinPayload,
     roomCode: string | undefined
-  ): Promise<TableResult<RouletteResultEvent>> {
+  ): Promise<TableResult<RouletteSpinOutcome>> {
     const wheel = this.resolveRoulette(payload.tableId, roomCode);
     if (!(wheel instanceof RouletteTableController)) return wheel;
-    const r = await wheel.spin(playerId, payload);
+    const r = await wheel.requestSpin(playerId, payload);
     if (r.ok) this.deps.onSeatingChanged?.(wheel.descriptor.roomCode);
+    return r;
+  }
+
+  async rouletteClearBets(playerId: string, tableId: string, roomCode: string | undefined) {
+    const wheel = this.resolveRoulette(tableId, roomCode);
+    if (!(wheel instanceof RouletteTableController)) return wheel;
+    const r = await wheel.clearBets(playerId);
+    if (r.ok) this.deps.onSeatingChanged?.(wheel.descriptor.roomCode);
+    return r;
+  }
+
+  async rouletteUndoBet(playerId: string, tableId: string, roomCode: string | undefined) {
+    const wheel = this.resolveRoulette(tableId, roomCode);
+    if (!(wheel instanceof RouletteTableController)) return wheel;
+    const r = await wheel.undoBet(playerId);
+    if (r.ok) this.deps.onSeatingChanged?.(wheel.descriptor.roomCode);
+    return r;
+  }
+
+  async rouletteRebet(
+    playerId: string,
+    displayName: string,
+    payload: RouletteRebetPayload,
+    roomCode: string | undefined
+  ): Promise<TableResult<{ newBalance: number; roundId: string }>> {
+    const wheel = this.resolveRoulette(payload.tableId, roomCode);
+    if (!(wheel instanceof RouletteTableController)) return wheel;
+    if (isBotId(playerId)) return reject('INVALID_INPUT', 'Reserved player id');
+    const r = await wheel.rebet(playerId, displayName, payload.clientSeed ?? '');
+    if (r.ok) this.deps.onSeatingChanged?.(wheel.descriptor.roomCode);
+    return r;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Table rebuy (top up a seated stack from the lobby wallet, up to maxBuyIn)
+  // ---------------------------------------------------------------------------
+
+  async rebuy(playerId: string, payload: TableRebuyPayload, roomCode: string | undefined): Promise<TableResult<{ stack: number; newBalance: number }>> {
+    if (this.slotMachines.has(payload.tableId) || this.rouletteTables.has(payload.tableId)) {
+      return reject('INVALID_ACTION', 'This game is wallet-direct; there is no stack to top up');
+    }
+    const table = this.resolveTable(payload.tableId, roomCode);
+    if (!(table instanceof BaseTableController)) return table;
+    if (!table.isSeated(playerId) || table.isLeaving(playerId)) return reject('NOT_SEATED', 'Take a seat before rebuying');
+    if (!Number.isSafeInteger(payload.amount) || payload.amount < 1) return reject('INVALID_INPUT', 'Rebuy amount must be a positive integer');
+    if (table.isHandInProgress()) return reject('INVALID_STATE', 'Rebuys land between hands; wait for this round to finish');
+    const scope = table.descriptor.walletScope;
+    const r = await this.runWallet(scope, playerId, async (): Promise<TableResult<{ stack: number; newBalance: number }>> => {
+      // Re-checked under the wallet lock: the stack may have changed meanwhile.
+      const stack = table.seatStack(playerId);
+      if (stack + payload.amount > table.maxBuyIn) {
+        return reject(
+          'INVALID_INPUT',
+          `Rebuy would put ${stack + payload.amount} chips on the felt; the table maximum is ${table.maxBuyIn} (add at most ${Math.max(0, table.maxBuyIn - stack)})`
+        );
+      }
+      let newBalance: number;
+      try {
+        newBalance = await this.deps.store.adjustBalance(scope, playerId, -payload.amount);
+      } catch (err) {
+        if (err instanceof InsufficientChipsError) {
+          return reject('INSUFFICIENT_CHIPS', `Wallet balance ${err.balance} is below the ${payload.amount} chip rebuy`);
+        }
+        throw err;
+      }
+      if (!table.addSeatChips(playerId, payload.amount)) {
+        newBalance = await this.deps.store.adjustBalance(scope, playerId, payload.amount);
+        return reject('INVALID_STATE', 'Rebuys land between hands; wait for this round to finish');
+      }
+      return { ok: true, value: { stack: table.seatStack(playerId), newBalance } };
+    });
+    if (r.ok) {
+      this.syncWallet(scope, playerId, table.descriptor);
+      this.deps.onSeatingChanged?.(table.descriptor.roomCode);
+    }
     return r;
   }
 
@@ -855,7 +1127,9 @@ export class TableManager {
       this.deps.scheduler.clearTimeout(existing.handle);
       this.seatOffers.delete(table.tableId);
     }
-    const open = table.snapshotFor(null).seats.find((s) => s.status === 'EMPTY' && s.playerId === null);
+    const open = table
+      .snapshotFor(null)
+      .seats.find((s) => s.status === 'EMPTY' && s.playerId === null && !this.reservationHolder(table.tableId, s.seatIndex));
     if (!open) return;
     const playerId = queue[0]!;
     const ttl = this.options.seatOfferTtlMs;
@@ -978,7 +1252,12 @@ export class TableManager {
       ts: this.deps.scheduler.now(),
     };
     void this.deps.progression
-      ?.onDealerTip(playerId, { roomTier: descriptor.roomTier ?? DEFAULT_ROOM_TIER, tableId: descriptor.tableId })
+      ?.onDealerTip(playerId, {
+        roomTier: descriptor.roomTier ?? DEFAULT_ROOM_TIER,
+        lobbyType: descriptor.lobbyType ?? 'public',
+        tableId: descriptor.tableId,
+        amount: payload.amount,
+      })
       .catch((err) => this.logger.error('[VelvetNoir] dealer tip XP failed', err));
     this.deps.broadcaster.toLobby(descriptor.roomCode, 'dealer_tipped', event);
     return { ok: true, value: event };
@@ -1006,6 +1285,8 @@ export class TableManager {
     const graceExpiresAtMs = now + this.options.graceMs;
     const seats: SeatRef[] = [];
     for (const wheel of this.rouletteTables.values()) wheel.removeViewer(playerId);
+    // A held chair is not kept for somebody whose line has dropped.
+    this.cancelReservation(playerId);
     for (const table of this.tables.values()) {
       table.removeSpectator(playerId);
       const seatIndex = table.seatIndexOf(playerId);
@@ -1031,6 +1312,7 @@ export class TableManager {
 
   private expireGrace(playerId: string): void {
     this.graceTimers.delete(playerId);
+    void this.openRounds?.settle(playerId);
     for (const table of [...this.tables.values()]) {
       if (table.isDisconnected(playerId)) table.onGraceExpired(playerId);
     }
@@ -1067,6 +1349,40 @@ export class TableManager {
     return { wasPending: timer !== undefined, seats };
   }
 
+  /**
+   * Server shutdown: stops every table (no more timers / actions), then returns every
+   * human's seated stack, live bets and open roulette stakes to their wallet so a
+   * restart never eats chips. Idempotent.
+   */
+  async shutdownAndRefund(): Promise<{ refunded: number }> {
+    if (this.shutDown) return { refunded: 0 };
+    this.shutDown = true;
+    this.dispose();
+    await this.openRounds?.settleAll();
+    let refunded = 0;
+    for (const [id, table] of [...this.tables]) {
+      for (const playerId of table.seatedPlayerIds()) {
+        if (isBotId(playerId)) continue;
+        const chips = this.forceSeatChips(table, playerId);
+        if (chips > 0) {
+          refunded += chips;
+          void this.credit(table.descriptor.walletScope, playerId, chips);
+        }
+      }
+      this.tables.delete(id);
+    }
+    for (const [id, wheel] of [...this.rouletteTables]) {
+      for (const r of wheel.drainOpenBets()) {
+        refunded += r.amount;
+        void this.credit(wheel.descriptor.walletScope, r.playerId, r.amount);
+      }
+      this.rouletteTables.delete(id);
+    }
+    this.slotMachines.clear();
+    await this.idle();
+    return { refunded };
+  }
+
   dispose(): void {
     this.bots?.dispose();
     for (const t of this.graceTimers.values()) this.deps.scheduler.clearTimeout(t.handle);
@@ -1075,5 +1391,6 @@ export class TableManager {
     for (const wheel of this.rouletteTables.values()) wheel.dispose();
     for (const offer of this.seatOffers.values()) this.deps.scheduler.clearTimeout(offer.handle);
     this.seatOffers.clear();
+    this.reservations.clear();
   }
 }

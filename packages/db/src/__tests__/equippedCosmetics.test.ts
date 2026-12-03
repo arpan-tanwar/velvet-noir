@@ -48,6 +48,8 @@ describe('Equipped cosmetics', () => {
     expect(isCosmeticSlot('hat')).toBe(false);
     expect(() => applyEquip({ unlockedCosmetics: [], equippedCosmetics: {} }, 'hat' as never, null)).toThrow(RangeError);
     for (const c of Object.values(COSMETIC_CATALOG)) expect(isCosmeticSlot(c.slot)).toBe(true);
-    expect(DEALER_TIP_RULES).toMatchObject({ minTip: 1, maxTip: 1000, xp: 10 });
+    // `xp: 10` is the deprecated legacy flat award; tip XP now scales via computeDealerTipXp
+    // (see track1aEconomy.test.ts) so 1-chip tips can no longer farm +10 XP.
+    expect(DEALER_TIP_RULES).toMatchObject({ minTip: 1, maxTip: 1000, chipsPerXp: 25, maxXpPerTip: 15 });
   });
 });

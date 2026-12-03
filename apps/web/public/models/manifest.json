@@ -1,86 +1,116 @@
 {
   "version": 1,
-  "generatedAt": "2026-11-28T17:20:53.705Z",
+  "generatedAt": "2026-12-03T02:11:38.292Z",
   "assets": {
     "casino-hall": {
       "id": "casino-hall",
       "category": "architecture",
       "url": "/models/architecture/casino-hall.glb",
       "format": "glb",
-      "bytes": 44048,
+      "bytes": 101476,
       "meshes": 21,
-      "materials": 7,
+      "materials": 2,
       "nodes": 21
+    },
+    "men_suit": {
+      "id": "men_suit",
+      "category": "characters",
+      "url": "/models/characters/men_suit.glb",
+      "format": "glb",
+      "bytes": 857732,
+      "meshes": 10,
+      "materials": 8,
+      "nodes": 68
+    },
+    "women_formal": {
+      "id": "women_formal",
+      "category": "characters",
+      "url": "/models/characters/women_formal.glb",
+      "format": "glb",
+      "bytes": 772040,
+      "meshes": 10,
+      "materials": 5,
+      "nodes": 57
+    },
+    "women_suit": {
+      "id": "women_suit",
+      "category": "characters",
+      "url": "/models/characters/women_suit.glb",
+      "format": "glb",
+      "bytes": 815424,
+      "meshes": 10,
+      "materials": 6,
+      "nodes": 57
     },
     "casino-stool": {
       "id": "casino-stool",
       "category": "props",
       "url": "/models/props/casino-stool.glb",
       "format": "glb",
-      "bytes": 9376,
-      "meshes": 3,
-      "materials": 7,
-      "nodes": 3
+      "bytes": 333812,
+      "meshes": 7,
+      "materials": 4,
+      "nodes": 7
     },
     "chip-stack": {
       "id": "chip-stack",
       "category": "props",
       "url": "/models/props/chip-stack.glb",
       "format": "glb",
-      "bytes": 15456,
-      "meshes": 5,
-      "materials": 7,
-      "nodes": 5
+      "bytes": 433664,
+      "meshes": 10,
+      "materials": 5,
+      "nodes": 10
     },
     "slot-machine": {
       "id": "slot-machine",
       "category": "slots",
       "url": "/models/slots/slot-machine.glb",
       "format": "glb",
-      "bytes": 10908,
-      "meshes": 6,
+      "bytes": 999876,
+      "meshes": 25,
       "materials": 7,
-      "nodes": 6
+      "nodes": 25
     },
     "blackjack-table": {
       "id": "blackjack-table",
       "category": "tables",
       "url": "/models/tables/blackjack-table.glb",
       "format": "glb",
-      "bytes": 10292,
-      "meshes": 4,
-      "materials": 7,
-      "nodes": 4
+      "bytes": 1433524,
+      "meshes": 20,
+      "materials": 8,
+      "nodes": 20
     },
     "poker-table": {
       "id": "poker-table",
       "category": "tables",
       "url": "/models/tables/poker-table.glb",
       "format": "glb",
-      "bytes": 17336,
-      "meshes": 5,
+      "bytes": 1275012,
+      "meshes": 17,
       "materials": 7,
-      "nodes": 5
+      "nodes": 17
     },
     "roulette-table": {
       "id": "roulette-table",
       "category": "tables",
       "url": "/models/tables/roulette-table.glb",
       "format": "glb",
-      "bytes": 16808,
-      "meshes": 7,
-      "materials": 7,
-      "nodes": 7
+      "bytes": 1076768,
+      "meshes": 16,
+      "materials": 5,
+      "nodes": 16
     },
     "teen-patti-table": {
       "id": "teen-patti-table",
       "category": "tables",
       "url": "/models/tables/teen-patti-table.glb",
       "format": "glb",
-      "bytes": 11528,
-      "meshes": 5,
+      "bytes": 1292120,
+      "meshes": 18,
       "materials": 7,
-      "nodes": 5
+      "nodes": 18
     }
   }
 }

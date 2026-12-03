@@ -28,11 +28,11 @@ class StageBoundary extends Component<{ children: ReactNode }, { failed: boolean
   }
 }
 
-export function CasinoStage({ insetBottom }: { insetBottom: number }) {
+export function CasinoStage({ insetBottom, insetTop }: { insetBottom: number; insetTop: number }) {
   return (
     <div className="stage">
       <StageBoundary>
-        <CasinoScene3D insetBottom={insetBottom} />
+        <CasinoScene3D insetBottom={insetBottom} insetTop={insetTop} />
       </StageBoundary>
       <WalkHud />
     </div>

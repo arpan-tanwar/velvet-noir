@@ -21,6 +21,7 @@ import type {
   PotAwardView,
   PotSettlementEvent,
   SeatState,
+  SeedCommitmentEvent,
   ShowdownHandView,
   SideshowRespondPayload,
   TableActionKind,
@@ -52,6 +53,7 @@ interface RoundSeed {
   nonce: number;
   serverSeedHex: string;
   shoe: ProtoCard[];
+  seatClientSeeds: Array<{ seatIndex: number; playerId: string; clientSeed: string }>;
 }
 
 /**
@@ -143,9 +145,30 @@ export class BlackjackTableController extends BaseTableController {
     this.state = r.state;
     this.profiles.set(playerId, { ...profile });
     this.spectators.delete(playerId);
+    this.sendUpcomingCommitment(playerId);
     this.afterChange();
     this.deps.onSeatingChanged();
     return { ok: true, value: undefined };
+  }
+
+  /**
+   * The hash sealing the NEXT round's shoe seed. That seed is generated when the previous
+   * round is dealt and published right then (and on every sit / spectate), so it is public
+   * before any client seed the round will use can be submitted.
+   */
+  private upcomingCommitment(): SeedCommitmentEvent | null {
+    if (!this.state.nextShoeSeedHash) return null;
+    return {
+      tableId: this.tableId,
+      handId: `${this.tableId}-next:${this.state.nonce + 1}`,
+      nonce: this.state.nonce + 1,
+      serverSeedHash: this.state.nextShoeSeedHash,
+    };
+  }
+
+  protected override sendUpcomingCommitment(playerId: string): void {
+    const c = this.upcomingCommitment();
+    if (c) this.deps.broadcaster.toPlayer(playerId, 'seed_commitment', c);
   }
 
   leave(playerId: string): TableResult<{ deferred: boolean }> {
@@ -167,16 +190,19 @@ export class BlackjackTableController extends BaseTableController {
     if (!this.isSeated(playerId)) return reject('NOT_SEATED', 'Only seated players can bet');
     if (this.leaveAfterRound.has(playerId)) return reject('NOT_SEATED', 'You have left this table');
     if (this.sittingOut.has(playerId)) return reject('INVALID_STATE', 'You are sitting out; sit back in to bet');
-    if (this.state.phase === 'SETTLEMENT') {
+    // Validate against the (would-be) next-round state FIRST: an invalid bet must never
+    // wipe the settlement display / results everyone else is still looking at.
+    const settling = this.state.phase === 'SETTLEMENT';
+    const base = settling ? this.nextRoundState() : this.state;
+    const before = this.chipSamples();
+    const r = placeBlackjackBet(base, playerId, payload.amount, this.now());
+    if (!r.ok) return reject(mapRejection(r.code), r.message);
+    if (settling) {
       // Betting for the next round closes the settlement display early.
       this.clearPhaseTimer();
-      this.resetForNextRound();
-      if (this.vacateDepartedSeats()) this.deps.onSeatingChanged();
     }
-    const before = this.chipSamples();
-    const r = placeBlackjackBet(this.state, playerId, payload.amount, this.now());
-    if (!r.ok) return reject(mapRejection(r.code), r.message);
     this.state = r.state;
+    if (settling && this.vacateDepartedSeats()) this.deps.onSeatingChanged();
     this.emitChipMovements(before, this.chipSamples(), 'BET', this.state.handId, this.chipsInCircle());
     const window = this.deps.timings.bettingWindowMs;
     if (window !== null && this.phaseTimer === null) {
@@ -192,13 +218,16 @@ export class BlackjackTableController extends BaseTableController {
     if (this.state.phase !== 'BETTING' && this.state.phase !== 'SETTLEMENT') {
       return reject('INVALID_STATE', 'A round is already in progress');
     }
+    if (this.leaveAfterRound.has(playerId)) return reject('NOT_SEATED', 'You have left this table');
+    // Only a player with a live bet on the felt may call the deal (a settled round's
+    // pending bets are cleared, so this also refuses re-dealing a finished round).
+    if (this.state.phase !== 'BETTING' || this.state.seats[idx].pendingBet <= 0) {
+      return reject('INVALID_STATE', 'Place a bet before dealing');
+    }
     if (payload.clientSeed) {
       const next = structuredClone(this.state);
       next.seats[idx].clientSeed = sanitizeClientSeed(payload.clientSeed, `bj-seat-${idx}`);
       this.state = next;
-    }
-    if (!this.state.seats.some((s) => s.playerId !== '' && s.pendingBet > 0)) {
-      return reject('INVALID_STATE', 'Place a bet before dealing');
     }
     this.dealRound();
     return { ok: true, value: undefined, handId: this.state.handId };
@@ -220,6 +249,22 @@ export class BlackjackTableController extends BaseTableController {
       return reject('INVALID_ACTION', `Active hand is #${this.state.seats[idx].activeHandIndex}`);
     }
     return this.applyAction(playerId, mapped, payload.amount ?? 0, payload.action);
+  }
+
+  addSeatChips(playerId: string, amount: number): boolean {
+    const idx = this.seatIndexOf(playerId);
+    if (idx < 0 || this.isHandInProgress() || this.leaveAfterRound.has(playerId)) return false;
+    const next = structuredClone(this.state);
+    next.seats[idx].chips += amount;
+    next.updatedAtMs = this.now();
+    this.state = next;
+    this.broadcastSnapshots();
+    return true;
+  }
+
+  seatStack(playerId: string): number {
+    const idx = this.seatIndexOf(playerId);
+    return idx < 0 ? 0 : this.state.seats[idx].chips + this.state.seats[idx].pendingBet;
   }
 
   sideshowRespond(_playerId: string, _payload: SideshowRespondPayload): TableResult {
@@ -284,6 +329,13 @@ export class BlackjackTableController extends BaseTableController {
       nonce: this.state.nonce,
       serverSeedHex: this.state.serverSeedHex,
       shoe: this.state.shoe.map((c) => ({ ...c })),
+      seatClientSeeds: this.state.seats
+        .filter((s) => s.hands.length > 0)
+        .map((s) => ({
+          seatIndex: s.seatIndex,
+          playerId: s.playerId,
+          clientSeed: s.clientSeed || `seat-${s.seatIndex}-default`,
+        })),
     };
     this.toViewers('seed_commitment', {
       tableId: this.tableId,
@@ -291,6 +343,9 @@ export class BlackjackTableController extends BaseTableController {
       nonce: this.state.nonce,
       serverSeedHash: this.state.serverSeedHash,
     });
+    // This round consumed the pre-committed shoe seed; seal the next one immediately.
+    const upcoming = this.upcomingCommitment();
+    if (upcoming) this.toViewers('seed_commitment', upcoming);
     const dealerUp = this.state.dealerCards[0];
     const seatsDealt = this.state.seats
       .filter((s) => s.hands.length > 0)
@@ -310,6 +365,11 @@ export class BlackjackTableController extends BaseTableController {
   }
 
   private resetForNextRound(): void {
+    this.state = this.nextRoundState();
+  }
+
+  /** Pure: the current state with the settled round cleared (phase BETTING). */
+  private nextRoundState(): BlackjackTableState {
     const next = structuredClone(this.state);
     next.phase = 'BETTING';
     next.dealerCards = [];
@@ -323,7 +383,7 @@ export class BlackjackTableController extends BaseTableController {
       s.activeHandIndex = 0;
     }
     next.updatedAtMs = this.now();
-    this.state = next;
+    return next;
   }
 
   private endRound(): void {
@@ -368,6 +428,9 @@ export class BlackjackTableController extends BaseTableController {
     } else {
       const hand = seat.hands[seat.activeHandIndex];
       validActions = ['BJ_HIT', 'BJ_STAND'];
+      if (hand && seat.hands.length === 1 && !hand.isFromSplit && !hand.isDoubled && hand.cards.length === 2) {
+        validActions.push('BJ_SURRENDER');
+      }
       if (hand && hand.cards.length === 2 && seat.chips >= hand.bet) {
         validActions.push('BJ_DOUBLE');
         if (
@@ -408,7 +471,13 @@ export class BlackjackTableController extends BaseTableController {
       }
       for (const hand of s.hands) {
         const ev = evaluateBlackjackHand(hand.cards, hand.isFromSplit);
-        const category = ev.isBlackjack ? 'Blackjack' : ev.isBusted ? `Bust (${ev.bestTotal})` : `${ev.bestTotal}`;
+        const category = hand.isSurrendered
+          ? 'Surrendered'
+          : ev.isBlackjack
+            ? 'Blackjack'
+            : ev.isBusted
+              ? `Bust (${ev.bestTotal})`
+              : `${ev.bestTotal}`;
         showdownHands.push({
           seatIndex: s.seatIndex,
           playerId: s.playerId,
@@ -421,8 +490,13 @@ export class BlackjackTableController extends BaseTableController {
             potIndex: awards.length,
             amount: hand.payout,
             winnerSeats: [s.seatIndex],
-            winningRankName:
-              hand.payout === hand.bet ? 'Push' : ev.isBlackjack ? 'Blackjack 3:2' : `Win (${category})`,
+            winningRankName: hand.isSurrendered
+              ? 'Surrender (half bet returned)'
+              : hand.payout === hand.bet
+                ? 'Push'
+                : ev.isBlackjack
+                  ? 'Blackjack 3:2'
+                  : `Win (${category})`,
           });
         }
       }
@@ -473,6 +547,7 @@ export class BlackjackTableController extends BaseTableController {
         nonce: this.roundSeed.nonce,
         serverSeed: this.roundSeed.serverSeedHex,
         deckOrder: this.roundSeed.shoe.map(toRevealedCardView),
+        seatClientSeeds: this.roundSeed.seatClientSeeds,
       };
       for (const id of audience) this.deps.broadcaster.toPlayer(id, 'seed_reveal', reveal);
     }
@@ -557,6 +632,11 @@ export class BlackjackTableController extends BaseTableController {
       currentStake: 0,
     };
     if (this.state.handId) snapshot.serverSeedHash = this.state.serverSeedHash;
+    const upcoming = this.upcomingCommitment();
+    if (upcoming) {
+      snapshot.nextServerSeedHash = upcoming.serverSeedHash;
+      snapshot.nextNonce = upcoming.nonce;
+    }
     return this.decorateSnapshot(snapshot);
   }
 

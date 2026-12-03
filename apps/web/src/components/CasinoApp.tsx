@@ -1,16 +1,18 @@
 'use client';
 
-import { useEffect } from 'react';
+import { CSSProperties, useEffect } from 'react';
 import { noirAudio } from '../audio/noirAudio';
 import { AVATAR_PRESETS } from '../canvas/spriteAtlas';
-import { measureLatency, randomSeed } from '../network/socketClient';
+import { measureLatency } from '../network/socketClient';
 import { uiStore } from '../store/uiStore';
 import { casinoStore, useCasinoStore } from '../store/useCasinoStore';
-import { CLINK_AT, TOAST_SECONDS } from '../three/handsMotion';
 import { CasinoStage } from './CasinoStage';
 import { FloorBar } from './FloorBar';
+import { loadIdentity, randomAlias, saveProfile } from './identity';
 import { LobbyGate } from './LobbyGate';
 import { Overlays } from './Overlays';
+import { holdRemaining, WHEEL_SPIN_MS } from './reveal';
+import { soundCues } from './soundCues';
 import { TableHud } from './TableHud';
 import { TopHud } from './TopHud';
 import { TouchControls } from './TouchControls';
@@ -18,47 +20,24 @@ import { useElementHeight } from './useElementHeight';
 
 const LATENCY_POLL_MS = 5000;
 
-function readStorage(area: 'local' | 'session', key: string): string | null {
-  try {
-    return (area === 'local' ? window.localStorage : window.sessionStorage).getItem(key);
-  } catch {
-    return null;
-  }
-}
-
-function writeStorage(area: 'local' | 'session', key: string, value: string): void {
-  try {
-    (area === 'local' ? window.localStorage : window.sessionStorage).setItem(key, value);
-  } catch {
-    // Private windows may refuse storage; the session still works without it.
-  }
-}
-
 export function CasinoApp() {
   const hasLobby = useCasinoStore((s) => s.lobby !== null);
   const seated = useCasinoStore((s) => s.table !== null);
-  const [, topRef] = useElementHeight(60);
+  const solo = useCasinoStore((s) => s.isSoloMode);
+  const [topHeight, topRef] = useElementHeight(96);
   const [hudHeight, hudRef] = useElementHeight(160);
 
   useEffect(() => {
-    // Per tab, so a refresh reclaims the seat while two tabs stay two players.
-    const playerId = readStorage('session', 'vn.playerId') ?? `vn-${randomSeed(10)}`;
-    const sessionToken = readStorage('session', 'vn.sessionToken') ?? randomSeed(24);
-    writeStorage('session', 'vn.playerId', playerId);
-    writeStorage('session', 'vn.sessionToken', sessionToken);
-    casinoStore.getState().setProfile({
-      playerId,
-      sessionToken,
-      displayName: readStorage('local', 'vn.displayName') ?? '',
-      avatarPreset: readStorage('local', 'vn.avatarPreset') ?? AVATAR_PRESETS[0],
+    // The member card survives closing the tab, so progress is never lost on return.
+    const identity = loadIdentity(undefined, {
+      displayName: randomAlias(),
+      avatarPreset: AVATAR_PRESETS[0],
     });
+    const { isGuest: _isGuest, ...profile } = identity;
+    casinoStore.getState().setProfile(profile);
+    saveProfile(profile);
     return casinoStore.subscribe((state, previous) => {
-      if (state.profile === previous.profile) return;
-      if (state.profile.sessionToken) {
-        writeStorage('session', 'vn.sessionToken', state.profile.sessionToken);
-      }
-      writeStorage('local', 'vn.displayName', state.profile.displayName);
-      writeStorage('local', 'vn.avatarPreset', state.profile.avatarPreset);
+      if (state.profile !== previous.profile) saveProfile(state.profile);
     });
   }, []);
 
@@ -77,42 +56,45 @@ export function CasinoApp() {
   }, []);
 
   // Sounds that follow from the store rather than from a particular button.
-  useEffect(
-    () =>
-      casinoStore.subscribe((state, previous) => {
-        if (state.slot.spinSerial > previous.slot.spinSerial) noirAudio.play('spin');
-        const served = state.barDrinks.at(-1);
-        if (
-          served &&
-          served !== previous.barDrinks.at(-1) &&
-          served.playerId === state.lobby?.yourPlayerId
-        ) {
-          noirAudio.play('drink');
+  useEffect(() => {
+    const pending = new Set<ReturnType<typeof setTimeout>>();
+    const unsubscribe = casinoStore.subscribe((state, previous) => {
+      // Leaving the floor silences whatever was still queued.
+      if (!state.lobby) {
+        pending.forEach(clearTimeout);
+        pending.clear();
+        return;
+      }
+      for (const cue of soundCues(state, previous, holdRemaining(), WHEEL_SPIN_MS)) {
+        if (cue.delayMs <= 0) {
+          noirAudio.play(cue.name);
+          continue;
         }
-        const toast = state.lastToast;
-        if (
-          toast &&
-          toast !== previous.lastToast &&
-          (toast.playerId === state.lobby?.yourPlayerId ||
-            (state.table !== null && toast.tableId === state.table.tableId))
-        ) {
-          // Rings as the raised glasses meet.
-          setTimeout(() => noirAudio.play('toast'), TOAST_SECONDS * CLINK_AT * 1000);
-        }
-        const { roulette, lobby } = state;
-        if (
-          roulette.revealed &&
-          !previous.roulette.revealed &&
-          roulette.result?.bets.some((b) => b.playerId === lobby?.yourPlayerId && b.payout > 0)
-        ) {
-          noirAudio.play('win');
-        }
-      }),
-    []
-  );
+        const id = setTimeout(() => {
+          pending.delete(id);
+          noirAudio.play(cue.name);
+        }, cue.delayMs);
+        pending.add(id);
+      }
+    });
+    return () => {
+      unsubscribe();
+      pending.forEach(clearTimeout);
+    };
+  }, []);
+
+  // A soft click under every button; chips have their own voice.
+  useEffect(() => {
+    const onClick = (event: MouseEvent) => {
+      const button = (event.target as Element | null)?.closest?.('button');
+      if (button && !button.disabled && button.dataset.sfx !== 'own') noirAudio.play('click');
+    };
+    window.addEventListener('click', onClick, true);
+    return () => window.removeEventListener('click', onClick, true);
+  }, []);
 
   useEffect(() => {
-    if (!hasLobby) return;
+    if (!hasLobby || solo) return;
     let alive = true;
     const probe = async () => {
       const latency = await measureLatency();
@@ -124,11 +106,21 @@ export function CasinoApp() {
       alive = false;
       clearInterval(id);
     };
-  }, [hasLobby]);
+  }, [hasLobby, solo]);
 
   return (
-    <main className="app">
-      <CasinoStage insetBottom={seated ? hudHeight : 0} />
+    <main
+      className="app"
+      style={
+        hasLobby
+          ? ({
+              '--hud-top': `${topHeight + 8}px`,
+              ...(seated ? { '--tray-h': `${hudHeight}px` } : {}),
+            } as CSSProperties)
+          : undefined
+      }
+    >
+      <CasinoStage insetBottom={seated ? hudHeight : 0} insetTop={hasLobby ? topHeight : 0} />
       <TopHud rootRef={topRef} />
       {hasLobby ? (
         seated ? (

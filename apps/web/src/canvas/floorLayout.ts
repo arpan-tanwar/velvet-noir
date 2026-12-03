@@ -1,4 +1,4 @@
-import type { GameKind, TableSummary } from '@velvet-noir/shared-events';
+import type { CasinoGameKind, GameKind, TableSummary } from '@velvet-noir/shared-events';
 import { GridPoint, isoToScreen } from './isoMath';
 
 export interface FloorSize {
@@ -160,12 +160,14 @@ export function findPath(
   return path.reverse();
 }
 
-export const GAME_LABEL: Record<GameKind, string> = {
+export const GAME_LABEL: Record<CasinoGameKind, string> = {
   'teen-patti': 'TEEN PATTI',
   poker: "HOLD'EM",
   blackjack: 'BLACKJACK',
   slots: 'SLOTS',
   roulette: 'ROULETTE',
+  baccarat: 'BACCARAT',
+  dice: 'NOIR DICE',
 };
 
 /** World-space centre of a table, used for camera focus and zoom targets. */

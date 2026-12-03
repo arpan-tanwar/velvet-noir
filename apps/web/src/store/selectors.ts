@@ -1,6 +1,7 @@
 import type {
   CardView,
   FloorPlayer,
+  PotSettlementEvent,
   SeatState,
   TableActionKind,
   TablePhase,
@@ -187,6 +188,11 @@ export function tableControls(state: CasinoData): TableControl[] {
     }
   }
 
+  // Surrender is offered only where the house offers it.
+  if (summary.gameType === 'blackjack' && prompt?.validActions.includes('BJ_SURRENDER')) {
+    controls.push(control('BJ_SURRENDER', 'Surrender', 'danger'));
+  }
+
   return controls.map((c) => ({
     ...c,
     enabled:
@@ -302,3 +308,57 @@ export function buildStageModel(state: CasinoData): FirstPersonModel | null {
     },
   };
 }
+
+export interface SettlementOutcome {
+  /** I had a seat and chips in this hand. */
+  played: boolean;
+  /** I came out ahead. Never true for someone else's pot. */
+  won: boolean;
+  /** My chips back minus my chips in. */
+  net: number;
+}
+
+/** What a finished hand meant for MY seat; spectators and bystanders get nothing. */
+export function settlementOutcome(
+  state: CasinoData,
+  settlement: PotSettlementEvent
+): SettlementOutcome {
+  const none = { played: false, won: false, net: 0 };
+  const table = state.table;
+  if (!table || table.mode !== 'seated' || table.tableId !== settlement.tableId) return none;
+  const seatIndex = table.seatIndex;
+  if (seatIndex === null) return none;
+  const returned = settlement.awards
+    .filter((award) => award.winnerSeats.includes(seatIndex))
+    .reduce((sum, award) => sum + Math.floor(award.amount / award.winnerSeats.length), 0);
+  const stake =
+    state.snapshots[settlement.tableId]?.seats.find((s) => s.seatIndex === seatIndex)?.totalBet ?? 0;
+  const net = returned - stake;
+  return { played: stake > 0 || returned > 0, won: returned > 0 && net > 0, net };
+}
+
+/** False while a hand I did not win is paying out, so its chips land in silence. */
+export function allowsWinJingle(state: CasinoData): boolean {
+  const { settlement, table } = state;
+  if (!settlement || !table || settlement.tableId !== table.tableId) return true;
+  return settlementOutcome(state, settlement).won;
+}
+
+/** The most I may add to my stack right now; 0 when a rebuy makes no sense. */
+export function rebuyCapacity(state: CasinoData): number {
+  const seat = mySeat(state);
+  const summary = activeTableSummary(state);
+  if (!seat || !summary || state.table?.mode !== 'seated') return 0;
+  const phase = activeSnapshot(state)?.phase ?? summary.phase;
+  const inHand = !BETTING_WINDOW.includes(phase) && seat.status !== 'WAITING';
+  return inHand ? 0 : state.chips;
+}
+
+export const rouletteRebetTotal = (state: CasinoData): number =>
+  state.lastRouletteBets.reduce((sum, bet) => sum + bet.amount, 0);
+
+export const dailyWheelReady = (state: CasinoData, now: number = Date.now()): boolean =>
+  !state.dailyWheel.spinning && now >= state.dailyWheel.nextSpinAvailableAt;
+
+export const claimableMissions = (state: CasinoData) =>
+  state.missions.filter((m) => m.completed && !m.claimed);

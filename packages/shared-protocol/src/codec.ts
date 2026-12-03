@@ -1,5 +1,4 @@
-import protobuf from 'protobufjs';
-import { TABLE_PROTOCOL_DESCRIPTOR } from './generated/tableProtocolDescriptor';
+import { velvet_noir } from './generated/tableProtocol.js';
 import {
   BlackjackHandSnapshot,
   BlackjackSeatSnapshot,
@@ -52,13 +51,7 @@ import {
   TeenPattiVariant,
 } from './types';
 
-const root = protobuf.Root.fromJSON(
-  TABLE_PROTOCOL_DESCRIPTOR as unknown as protobuf.INamespace
-);
-root.resolveAll();
-
-const ClientPacketType = root.lookupType('velvet_noir.table.v1.ClientPacket');
-const ServerPacketType = root.lookupType('velvet_noir.table.v1.ServerPacket');
+const { ClientPacket: ClientPacketType, ServerPacket: ServerPacketType } = velvet_noir.table.v1;
 
 function toNum(v: unknown, fallback = 0): number {
   if (typeof v === 'number' && Number.isFinite(v)) return v;
@@ -256,7 +249,7 @@ export function decodeClientPacket(bytes: Uint8Array): ClientPacket {
     throw new ProtocolDecodeError('Empty binary frame');
   }
 
-  let decodedMsg: protobuf.Message<Record<string, unknown>>;
+  let decodedMsg: object;
   try {
     decodedMsg = ClientPacketType.decode(bytes);
   } catch (err) {
@@ -270,7 +263,7 @@ export function decodeClientPacket(bytes: Uint8Array): ClientPacket {
     longs: Number,
     defaults: false,
     oneofs: true,
-  }) as Record<string, unknown>;
+  });
 
   const packetId = toStr(obj.packetId);
   const intentType = toNum(obj.intentType) as ClientIntentType;
@@ -677,7 +670,7 @@ export function decodeServerPacket(bytes: Uint8Array): ServerPacket {
     throw new ProtocolDecodeError('Empty binary frame');
   }
 
-  let decodedMsg: protobuf.Message<Record<string, unknown>>;
+  let decodedMsg: object;
   try {
     decodedMsg = ServerPacketType.decode(bytes);
   } catch (err) {
@@ -691,7 +684,7 @@ export function decodeServerPacket(bytes: Uint8Array): ServerPacket {
     longs: Number,
     defaults: false,
     oneofs: true,
-  }) as Record<string, unknown>;
+  });
 
   const base = {
     sequence: toNum(obj.sequence),

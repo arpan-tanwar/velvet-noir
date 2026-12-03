@@ -57,6 +57,10 @@ export interface BlackjackHandState {
   isStood: boolean;
   isFromSplit: boolean;
   payout: number;
+  /** True for hands created by splitting a pair of Aces: one card each, auto-stand, no re-split. */
+  isSplitAces?: boolean;
+  /** True once the player has surrendered this hand (half the bet refunded, hand resolved). */
+  isSurrendered?: boolean;
 }
 
 export interface BlackjackSeatState {
@@ -81,6 +85,8 @@ export interface BlackjackTableState {
   shoeCursor: number;
   serverSeedHex: string;
   serverSeedHash: string;
+  nextShoeSeedHex?: string;
+  nextShoeSeedHash?: string;
   dealerCards: ProtoCard[];
   dealerHoleRevealed: boolean;
   activeSeatIndex: number;
@@ -170,6 +176,7 @@ export function createInitialBlackjackTable(
     seats.push(createEmptySeat(i));
   }
   const seed = generateServerSeed();
+  const nextSeed = generateServerSeed();
   const shuffle = provablyFairShuffleShoe(seed.serverSeedHex, [], 0, config.numDecks);
 
   return {
@@ -181,6 +188,8 @@ export function createInitialBlackjackTable(
     shoeCursor: 0,
     serverSeedHex: seed.serverSeedHex,
     serverSeedHash: seed.serverSeedHash,
+    nextShoeSeedHex: nextSeed.serverSeedHex,
+    nextShoeSeedHash: nextSeed.serverSeedHash,
     dealerCards: [],
     dealerHoleRevealed: false,
     activeSeatIndex: -1,
@@ -342,9 +351,15 @@ export function dealBlackjackRound(
   next.nonce += 1;
   next.handId = `${next.config.tableId}-bj-${next.nonce}`;
 
-  // Reshuffle shoe if below penetration threshold
+  // Reshuffle shoe if below penetration threshold using pre-committed seed
   if (next.shoe.length - next.shoeCursor < next.config.reshuffleThresholdCards) {
-    const seed = generateServerSeed();
+    const seed =
+      next.nextShoeSeedHex && next.nextShoeSeedHash
+        ? { serverSeedHex: next.nextShoeSeedHex, serverSeedHash: next.nextShoeSeedHash }
+        : generateServerSeed();
+    const upcoming = generateServerSeed();
+    next.nextShoeSeedHex = upcoming.serverSeedHex;
+    next.nextShoeSeedHash = upcoming.serverSeedHash;
     const clientSeeds: SeatClientSeedInput[] = bettors.map((s) => ({
       seatIndex: s.seatIndex,
       playerId: s.playerId,
@@ -475,6 +490,7 @@ function runDealerAndSettle(next: BlackjackTableState, nowMs: number): Blackjack
 
   const hasLiveHand = next.seats.some((s) =>
     s.hands.some((h) => {
+      if (h.isSurrendered) return false;
       const ev = evaluateBlackjackHand(h.cards, h.isFromSplit);
       return !ev.isBusted && !ev.isBlackjack;
     })
@@ -517,6 +533,8 @@ function settleBlackjackRound(next: BlackjackTableState, nowMs: number): Blackja
     }
 
     for (const hand of s.hands) {
+      // Surrendered hands were already refunded & accounted for at surrender time.
+      if (hand.isSurrendered) continue;
       const pEval = evaluateBlackjackHand(hand.cards, hand.isFromSplit);
       let payout = 0;
 
@@ -524,7 +542,8 @@ function settleBlackjackRound(next: BlackjackTableState, nowMs: number): Blackja
         payout = 0;
       } else if (pEval.isBlackjack && !dEval.isBlackjack) {
         // 3:2 Blackjack payout: stake + 1.5 * stake
-        payout = hand.bet + Math.floor((hand.bet * 3) / 2);
+        // Odd stakes round in the player's favour.
+        payout = hand.bet + Math.ceil((hand.bet * 3) / 2);
       } else if (dEval.isBlackjack && !pEval.isBlackjack) {
         payout = 0;
       } else if (pEval.isBlackjack && dEval.isBlackjack) {
@@ -635,7 +654,33 @@ export function applyBlackjackAction(
     return { ok: false, code: RejectionCode.INVALID_STATE, message: 'No active hand' };
   }
 
+  if (hand.isStood || hand.isSurrendered) {
+    return { ok: false, code: RejectionCode.INVALID_STATE, message: 'Active hand is already resolved' };
+  }
+
   switch (action) {
+    case TableActionType.BJ_SURRENDER: {
+      if (
+        activeSeat.hands.length !== 1 ||
+        hand.isFromSplit ||
+        hand.isDoubled ||
+        hand.cards.length !== 2
+      ) {
+        return {
+          ok: false,
+          code: RejectionCode.INVALID_ACTION,
+          message: 'Surrender only allowed on the initial 2-card hand before hit, double or split',
+        };
+      }
+      const refund = Math.ceil(hand.bet / 2);
+      hand.isSurrendered = true;
+      hand.isStood = true;
+      hand.payout = refund;
+      activeSeat.chips += refund;
+      next.houseNetChips += hand.bet - refund;
+      return advanceTurnOrSettle(next, nowMs);
+    }
+
     case TableActionType.BJ_HIT: {
       hand.cards.push(drawShoeCard(next, true));
       const ev = evaluateBlackjackHand(hand.cards, hand.isFromSplit);
@@ -692,6 +737,13 @@ export function applyBlackjackAction(
           message: 'Split requires two cards of equal value',
         };
       }
+      if (hand.isSplitAces) {
+        return {
+          ok: false,
+          code: RejectionCode.INVALID_ACTION,
+          message: 'Split Aces cannot be re-split',
+        };
+      }
       if (activeSeat.chips < hand.bet) {
         return {
           ok: false,
@@ -700,6 +752,7 @@ export function applyBlackjackAction(
         };
       }
 
+      const splittingAces = hand.cards[0].rank === CardRank.RANK_A;
       activeSeat.chips -= hand.bet;
       const splitCard = hand.cards.pop()!;
       hand.isFromSplit = true;
@@ -714,12 +767,23 @@ export function applyBlackjackAction(
         isFromSplit: true,
         payout: 0,
       };
+
+      for (const h of [hand, newHand]) {
+        if (splittingAces) {
+          // Split Aces: exactly one card each, then auto-stand (no hit, no re-split).
+          h.isSplitAces = true;
+          h.isStood = true;
+        } else if (evaluateBlackjackHand(h.cards, true).bestTotal === 21) {
+          // Never prompt Hit/Stand on a split hand that already totals 21.
+          h.isStood = true;
+        }
+      }
+
       activeSeat.hands.splice(activeSeat.activeHandIndex + 1, 0, newHand);
       activeSeat.hands.forEach((h, idx) => {
         h.handIndex = idx;
       });
-      next.updatedAtMs = nowMs;
-      return { ok: true, state: next, value: undefined };
+      return advanceTurnOrSettle(next, nowMs);
     }
 
     default:

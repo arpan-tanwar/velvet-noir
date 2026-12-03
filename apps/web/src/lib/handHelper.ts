@@ -39,6 +39,7 @@ export interface HandReadingInput {
   holeCards: readonly CardView[];
   communityCards?: readonly CardView[];
   variant?: TeenPattiVariantId;
+  hukamWildCard?: CardView | null;
 }
 
 /**
@@ -50,15 +51,21 @@ export function describeHand({
   holeCards,
   communityCards = [],
   variant = 'CLASSIC',
+  hukamWildCard,
 }: HandReadingInput): string | null {
   if (holeCards.length === 0 || holeCards.some((c) => !c.faceUp)) return null;
   const hole = holeCards.map(toProtoCard);
 
   if (game === 'teen-patti') {
     if (hole.length !== 3) return null;
-    const label = evaluateTeenPattiVariantHand(hole, { variant: VARIANT[variant] }).categoryLabel;
-    // The Hukam rank is not published to the table view, so wilds are not applied.
-    return variant === 'HUKAM' ? `${label} (before Hukam wilds)` : label;
+    if (variant === 'HUKAM' && !hukamWildCard) {
+      const label = evaluateTeenPattiVariantHand(hole, { variant: VARIANT[variant] }).categoryLabel;
+      return `${label} (before Hukam wilds)`;
+    }
+    return evaluateTeenPattiVariantHand(hole, {
+      variant: VARIANT[variant],
+      hukamRank: hukamWildCard ? (hukamWildCard.rank as number as CardRank) : undefined,
+    }).categoryLabel;
   }
 
   if (game === 'poker') {

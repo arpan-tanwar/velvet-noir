@@ -18,7 +18,7 @@ import { GOLD, NoirFigure, Plate, SpeechBubble, Spot } from './primitives';
 import { RoomMood } from './roomMood';
 import { BallDrop, ballState, betSpot, ORBIT_SPEED, planBallDrop, TRACK_RADIUS } from './rouletteMotion';
 import { ChipPile, TableChips } from './TableProps';
-import { marqueeBoardTexture, rouletteFeltTexture, wheelTexture } from './textures';
+import { feltNormalTexture, marqueeBoardTexture, rouletteFeltTexture, wheelTexture } from './textures';
 import { ROULETTE_WHEEL, TablePlacement } from './world/layout';
 
 const R = ROULETTE_WHEEL.radius;
@@ -63,13 +63,15 @@ function Wheel({ tableId }: { tableId: string }) {
   useFrame((_, rawDt) => {
     const dt = Math.min(rawDt, 0.1);
     const m = motion.current;
-    const { roulette, rouletteHistory } = casinoStore.getState();
+    const { roulette, rouletteHistory, table } = casinoStore.getState();
     const result = roulette.result?.tableId === tableId ? roulette.result : null;
-    const live = roulette.spinning || (result !== null && !roulette.revealed);
+    // The spin in flight belongs to the wheel I am playing; other wheels idle.
+    const spinning = roulette.spinning && table?.mode === 'roulette' && table.tableId === tableId;
+    const live = spinning || (result !== null && !roulette.revealed);
     if (rotor.current) rotor.current.rotation.y -= (live ? LIVE_SPIN : IDLE_SPIN) * dt;
 
     let height = 0;
-    if (roulette.spinning) {
+    if (spinning) {
       // Awaiting the house: the ball runs the outer track against the rotor.
       m.drop = null;
       m.roundId = null;
@@ -101,7 +103,7 @@ function Wheel({ tableId }: { tableId: string }) {
         m.resting = true;
         if (m.roundId) casinoStore.getState().revealRoulette(m.roundId);
       }
-    } else if (!roulette.spinning) {
+    } else if (!spinning) {
       const last = result?.winningNumber ?? rouletteHistory[tableId]?.[0]?.number ?? 0;
       m.angle = pocketAngle(last);
       m.radius = 0.68;
@@ -218,11 +220,19 @@ export function RouletteZone({
   const dealerBubble = useCasinoStore((s) => s.bubbles[`dealer:${tableId}`]);
 
   const felt = useMemo(
-    () => new THREE.MeshStandardMaterial({ roughness: 0.92, metalness: 0.02 }),
+    () =>
+      new THREE.MeshStandardMaterial({
+        roughness: 0.9,
+        metalness: 0.02,
+        normalMap: feltNormalTexture(),
+        normalScale: new THREE.Vector2(0.35, 0.35),
+      }),
     []
   );
   const trim = gold(mood.accent);
-  felt.color.set(mood.felt);
+  useEffect(() => {
+    felt.color.set(mood.felt);
+  }, [felt, mood.felt]);
   useEffect(() => {
     model.traverse((node) => {
       if (!(node instanceof THREE.Mesh)) return;
@@ -270,7 +280,7 @@ export function RouletteZone({
         coneOpacity={active ? 0.03 : 0.075}
       />
       <group position={[placement.dealer.x, 0, placement.dealer.z]} rotation={[0, Math.PI, 0]}>
-        <NoirFigure preset="inspector" />
+        <NoirFigure preset="dealer" seed={tableId} />
       </group>
       {dealerBubble && (
         <SpeechBubble
@@ -301,7 +311,7 @@ export function RouletteZone({
             { text: GAME_LABEL[summary.gameType], color: '#b9b4ab', size: 22 },
           ]}
           position={[x, 2.45, z]}
-          width={1.35}
+          width={1.75}
         />
       )}
     </group>

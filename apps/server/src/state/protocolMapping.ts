@@ -173,6 +173,7 @@ export const BLACKJACK_ACTIONS: Partial<Record<TableActionKind, TableActionType>
   BJ_SPLIT: TableActionType.BJ_SPLIT,
   BJ_INSURANCE: TableActionType.BJ_INSURANCE,
   BJ_DECLINE_INSURANCE: TableActionType.BJ_DECLINE_INSURANCE,
+  BJ_SURRENDER: TableActionType.BJ_SURRENDER,
 };
 
 /**

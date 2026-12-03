@@ -1,10 +1,21 @@
 import type {
+  BaccaratBetKind,
+  HiLoPlayPayload,
+  HiLoStateEvent,
+  BaccaratResultEvent,
   BarDrinkId,
   BarDrinkServedEvent,
   CardView,
   ChatMessageEvent,
+  DailyWheelResultEvent,
+  DiceBetKind,
+  DiceResultEvent,
   EquippedCosmetics,
+  LoungeSpotOccupancy,
+  StageShowStateEvent,
+  VipTierId,
   RouletteResultEvent,
+  SeatClientSeedView,
   SeatOpenOfferEvent,
   GameKind,
   LobbyStateEvent,
@@ -18,6 +29,7 @@ import type {
   SideshowPromptEvent,
   SideshowResolvedEvent,
   SlotSpinResultEvent,
+  StoreBundleId,
   TableChipEvent,
   TableSnapshotEvent,
   TurnPromptEvent,
@@ -75,6 +87,43 @@ export interface SlotState {
   result: SlotSpinResultEvent | null;
   /** Set once the reels have visibly stopped, so the HUD never spoils them. */
   revealed: boolean;
+  /** The cabinet (table id) this spin belongs to. */
+  machineId?: string;
+}
+
+/** A settled round's seeds, ready for the fair-play verifier. */
+export interface FairProof {
+  game: 'baccarat' | 'dice' | 'wheel' | 'slots' | 'roulette';
+  roundId: string;
+  serverSeed: string;
+  serverSeedHash: string;
+  clientSeed: string;
+  /** Null where the house does not report one. */
+  nonce: number | null;
+  /** All seated bettors' client seeds when applicable (e.g. Roulette). */
+  seatClientSeeds?: SeatClientSeedView[];
+  /** The hash published before the round; null when none was. Should equal `serverSeedHash`. */
+  committedHash: string | null;
+  ts: number;
+}
+
+export interface LinkAccountResult {
+  ok: boolean;
+  /** Shown once; the house keeps only its hash. */
+  recoveryCode?: string;
+  error?: string;
+}
+
+export interface RecoverAccountResult {
+  ok: boolean;
+  error?: string;
+}
+
+export interface PurchaseResult {
+  ok: boolean;
+  /** Velvet Cash spent (0 when the house replayed an unlock it already charged). */
+  cashSpent?: number;
+  error?: string;
 }
 
 export interface RouletteRound {
@@ -108,12 +157,122 @@ export interface ProvenHand {
   serverSeed: string;
   serverSeedHash: string;
   deckOrder: CardView[];
+  seatClientSeeds?: SeatClientSeedView[];
+  /**
+   * True when `serverSeedHash` is the hash this browser received BEFORE the round (the
+   * `-next` commitment, published before any client seed for it was accepted). False when
+   * only the commitment sent at the deal was seen (e.g. I arrived mid-round).
+   */
+  sealedBeforeSeeds: boolean;
+}
+
+/** A glass in my hand. */
+export interface MyDrink {
+  drinkId: BarDrinkId;
+  sipsLeft: number;
+  /** Epoch ms after which the glass is finished for me. */
+  expiresAt: number;
+}
+
+export type BalanceDeltaKind = 'win' | 'jackpot' | 'loss' | 'level' | 'drink';
+
+/** The latest change to MY chips, for floating numbers. Never an opponent's. */
+export interface BalanceDelta {
+  amount: number;
+  label: string;
+  kind: BalanceDeltaKind;
+  ts: number;
+}
+
+export type CelebrationTier = 'win' | 'big' | 'jackpot' | 'level';
+
+export interface Celebration {
+  title: string;
+  subtitle: string;
+  amount?: number;
+  tier: CelebrationTier;
+  ts: number;
+}
+
+export interface StageEffect {
+  id: string;
+  kind: 'tip' | 'applause';
+  displayName: string;
+  amount?: number;
+  ts: number;
+}
+
+export interface RouletteBetMemo {
+  betType: RouletteBetKind;
+  numbers: number[];
+  amount: number;
+}
+
+export interface BaccaratRound {
+  playing: boolean;
+  result: BaccaratResultEvent | null;
+  /** Newest first. */
+  history: BaccaratResultEvent[];
+}
+
+export interface DiceRound {
+  rolling: boolean;
+  result: DiceResultEvent | null;
+  /** Newest first. */
+  history: DiceResultEvent[];
+}
+
+export interface DailyWheelState {
+  spinning: boolean;
+  result: DailyWheelResultEvent | null;
+  /** Epoch ms; 0 when nothing says I have to wait. */
+  nextSpinAvailableAt: number;
+}
+
+export interface HouseData {
+  /** Playing the in-browser house, with no live server. */
+  isSoloMode: boolean;
+  lastBalanceDelta: BalanceDelta | null;
+  celebration: Celebration | null;
+  lastRouletteBets: RouletteBetMemo[];
+  stageShow: StageShowStateEvent | null;
+  recentStageEffects: StageEffect[];
+  /** Keyed by lounge spot id. */
+  loungeOccupancy: Record<string, LoungeSpotOccupancy>;
+  myLoungeSpotId: string | null;
+  baccarat: BaccaratRound;
+  dice: DiceRound;
+  dailyWheel: DailyWheelState;
+  dailyStreak: number;
+  vipTier: VipTierId;
+  /** The best club pass bought; `vipTier` also counts what XP earned. */
+  vipPassTier: VipTierId;
+  /** My public-floor wallet, even while `chips` shows a private room's money. */
+  walletChips: number;
+  /** Earned Velvet Cash (N$): virtual, spent only on Cashier Collector Packs. No real money. */
+  cashBalance: number;
+  accountHandle: string | null;
+  storePending: StoreBundleId | null;
+  /** Latest sealed seed hash published for each table, cabinet or mini-game id. */
+  fairCommitments: Record<string, SeedCommitmentEvent>;
+  /** Card-table hashes announced for an upcoming round, keyed `${tableId}#${nonce}`. */
+  preCommitments: Record<string, SeedCommitmentEvent>;
+  lastBaccaratProof: FairProof | null;
+  lastDiceProof: FairProof | null;
+  lastWheelProof: FairProof | null;
+  lastSlotProof: FairProof | null;
+  lastRouletteProof: FairProof | null;
+  /** The last revealed spin of each cabinet, keyed by its table id. */
+  slotResultsByMachine: Record<string, SlotSpinResultEvent>;
+  mutedPlayerIds: string[];
+  mutedPlayerNames: Record<string, string>;
+  reportedMessageIds: string[];
 }
 
 export interface SocialData {
   provenHand: ProvenHand | null;
   equippedCosmetics: EquippedCosmetics;
-  myDrink: BarDrinkId | null;
+  myDrink: MyDrink | null;
   roulette: RouletteRound;
   rouletteHistory: Record<string, RouletteHistory>;
   chatLog: ChatMessageEvent[];
@@ -125,6 +284,9 @@ export interface SocialData {
   /** Tables whose FIFO waitlist I have joined. */
   waitlist: Record<string, boolean>;
   seatOffer: SeatOpenOfferEvent | null;
+  /** A chair held for me until the House Regular in it finishes the hand. */
+  reservedSeat: { tableId: string; seatIndex: number } | null;
+  hilo: { round: HiLoStateEvent | null; pending: boolean };
 }
 
 export interface FocusRequest {
@@ -150,7 +312,7 @@ export interface ProgressionData {
   drinkPending: BarDrinkId | null;
 }
 
-export interface CasinoData extends ProgressionData, SocialData {
+export interface CasinoData extends ProgressionData, SocialData, HouseData {
   connection: ConnectionStatus;
   latencyMs: number | null;
   joining: boolean;
@@ -257,6 +419,38 @@ export interface CasinoActions {
   acceptSeatOffer: () => void;
   declineSeatOffer: () => void;
 
+  /** Leaves any live line and walks into the in-browser house. */
+  enterSoloHouse: (profile?: Partial<Profile>) => void;
+  tableRebuy: (amount: number) => void;
+  rouletteClearBets: () => void;
+  rouletteUndoBet: () => void;
+  rouletteRebet: () => void;
+  sipDrink: () => void;
+  orderBarRound: (drinkId: BarDrinkId) => void;
+  tipStage: (amount: number) => void;
+  applaudStage: () => void;
+  sitLounge: (spotId: string) => void;
+  leaveLounge: () => void;
+  playBaccarat: (bets: Array<{ type: BaccaratBetKind; amount: number }>) => void;
+  playHiLo: (action: HiLoPlayPayload['action'], stake?: number) => void;
+  playDice: (bets: Array<{ type: DiceBetKind; amount: number }>) => void;
+  spinDailyWheel: () => void;
+  buyCosmetic: (itemId: string, equip?: boolean) => void;
+  upgradeVip: (targetTier?: VipTierId) => void;
+  claimMission: (missionId: string) => void;
+  dismissCelebration: () => void;
+
+  linkAccount: (handle: string, pin: string) => Promise<LinkAccountResult>;
+  /** Takes over the recovered card and rejoins the floor if I was on it. */
+  recoverAccount: (handleOrRecoveryCode: string, pin?: string) => Promise<RecoverAccountResult>;
+  /** Unlocks a Collector Pack with Velvet Cash (idempotent per request; never double-charges). */
+  purchaseStoreBundle: (bundleId: StoreBundleId) => Promise<PurchaseResult>;
+  /** Hides a player's chat, bubbles and emotes, now and from here on. */
+  mutePlayer: (playerId: string, displayName?: string) => void;
+  unmutePlayer: (playerId: string) => void;
+  reportChatMessage: (id: string) => void;
+
+  pushNotice: (text: string, tone?: Notice['tone']) => void;
   dismissNotice: (id: number) => void;
   dismissSettlement: () => void;
   dismissSideshowResult: () => void;

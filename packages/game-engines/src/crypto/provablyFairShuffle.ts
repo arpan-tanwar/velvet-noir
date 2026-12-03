@@ -1,5 +1,5 @@
-import crypto from 'node:crypto';
 import { CardRank, CardSuit, ProtoCard } from '@velvet-noir/shared-protocol';
+import { bytesToHex, hmacSha512Bytes, sha256Hex } from './pureFairRng';
 
 export interface SeatClientSeedInput {
   seatIndex: number;
@@ -77,12 +77,13 @@ export function createOrderedDeck(): ProtoCard[] {
 }
 
 /**
- * Generates a 256-bit (32-byte) cryptographic server seed from OS hardware entropy
+ * Generates a 256-bit (32-byte) cryptographic server seed from hardware entropy
  * and computes its SHA-256 commitment hash C = SHA256(server_seed).
  */
 export function generateServerSeed(): GeneratedServerSeed {
-  const serverSeedBytes = new Uint8Array(crypto.randomBytes(32));
-  const serverSeedHex = Buffer.from(serverSeedBytes).toString('hex');
+  const serverSeedBytes = new Uint8Array(32);
+  globalThis.crypto.getRandomValues(serverSeedBytes);
+  const serverSeedHex = bytesToHex(serverSeedBytes);
   const serverSeedHash = hashServerSeed(serverSeedHex);
   return {
     serverSeedBytes,
@@ -95,19 +96,21 @@ export function generateServerSeed(): GeneratedServerSeed {
  * Computes the SHA-256 commitment hash of the 256-bit server_seed hex string.
  */
 export function hashServerSeed(serverSeedHex: string): string {
-  return crypto.createHash('sha256').update(serverSeedHex, 'utf8').digest('hex');
+  return sha256Hex(serverSeedHex);
 }
 
 /**
- * Sanitizes a user-provided client_seed to bounded printable UTF-8 (max 64 chars).
+ * Sanitizes a user-provided client_seed to single-line bounded printable UTF-8 (max 64 chars).
  */
 export function sanitizeClientSeed(rawSeed: string | undefined, fallback: string): string {
-  const trimmed = (rawSeed ?? '').trim();
+  const trimmed = (rawSeed ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
   if (trimmed.length === 0) {
     return fallback;
   }
   return trimmed.slice(0, 64);
 }
+
+const UTF8 = new TextEncoder();
 
 /**
  * Concatenates seated client seeds in ascending seat_index order with unambiguous
@@ -123,7 +126,7 @@ export function concatenateClientSeeds(
         entry.clientSeed,
         `seat-${entry.seatIndex}-default`
       );
-      const byteLen = Buffer.byteLength(seed, 'utf8');
+      const byteLen = UTF8.encode(seed).byteLength;
       return `${entry.seatIndex}:${byteLen}:${seed}`;
     })
     .join('|');
@@ -137,16 +140,18 @@ export function concatenateClientSeeds(
  */
 export class HmacSha512DigestStream {
   private readonly serverSeedHex: string;
+  private readonly keyBytes: Uint8Array;
   private readonly concatenatedSeeds: string;
   private readonly nonce: number;
   private counter = 0;
-  private currentBlock: Buffer = Buffer.alloc(0);
+  private currentBlock: Uint8Array = new Uint8Array(0);
   private offset = 0;
   public bytesConsumed = 0;
   public digestBlocksComputed = 0;
 
   constructor(serverSeedHex: string, concatenatedSeeds: string, nonce: number) {
     this.serverSeedHex = serverSeedHex;
+    this.keyBytes = UTF8.encode(serverSeedHex);
     this.concatenatedSeeds = concatenatedSeeds;
     this.nonce = nonce;
   }
@@ -154,15 +159,12 @@ export class HmacSha512DigestStream {
   public nextByte(): number {
     if (this.offset >= this.currentBlock.length) {
       const message = `${this.serverSeedHex}:${this.concatenatedSeeds}:${this.nonce}:${this.counter}`;
-      this.currentBlock = crypto
-        .createHmac('sha512', this.serverSeedHex)
-        .update(message, 'utf8')
-        .digest();
+      this.currentBlock = hmacSha512Bytes(this.keyBytes, UTF8.encode(message));
       this.counter += 1;
       this.digestBlocksComputed += 1;
       this.offset = 0;
     }
-    const byte = this.currentBlock[this.offset];
+    const byte = this.currentBlock[this.offset]!;
     this.offset += 1;
     this.bytesConsumed += 1;
     return byte;

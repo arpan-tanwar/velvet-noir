@@ -6,12 +6,19 @@ import { useState } from 'react';
 import {
   BetSelection,
   colorOf,
+  isLegalRouletteBet,
+  normalizeBetNumbers,
   OUTSIDE_LABEL,
   payoutOdds,
   selectionKey,
   selectionLabel,
 } from '../lib/roulette';
-import { activeSnapshot, activeTableSummary, wagering } from '../store/selectors';
+import {
+  activeSnapshot,
+  activeTableSummary,
+  rouletteRebetTotal,
+  wagering,
+} from '../store/selectors';
 import type { CasinoState, RouletteHistory } from '../store/types';
 import { casinoStore } from '../store/useCasinoStore';
 import { Stake } from './BetControls';
@@ -71,10 +78,32 @@ export function RecentNumbers({ history }: { history: RouletteHistory }) {
   );
 }
 
+type InsideMode = 'STRAIGHT' | 'SPLIT' | 'STREET' | 'CORNER';
+const INSIDE_MODES: ReadonlyArray<{ mode: InsideMode; label: string; odds: string }> = [
+  { mode: 'STRAIGHT', label: 'Straight', odds: '35:1' },
+  { mode: 'SPLIT', label: 'Split', odds: '17:1' },
+  { mode: 'STREET', label: 'Street', odds: '11:1' },
+  { mode: 'CORNER', label: 'Corner', odds: '8:1' },
+];
+
+/** From the call of "no more bets" until the felt is cleared, the wheel has the stage. */
+export function watchingWheel(state: CasinoState): boolean {
+  const { roulette } = state;
+  return (
+    roulette.spinning ||
+    (roulette.result !== null && !roulette.revealed) ||
+    (roulette.result !== null && activeSnapshot(state)?.phase === 'POT_SETTLEMENT')
+  );
+}
+
 export function RouletteHud({ state }: { state: CasinoState }) {
   const summary = activeTableSummary(state)!;
   const snapshot = activeSnapshot(state);
   const [selected, setSelected] = useState<BetSelection | null>(null);
+  const [insideMode, setInsideMode] = useState<InsideMode>('STRAIGHT');
+  const [splitAnchor, setSplitAnchor] = useState<number | null>(null);
+  /** Narrow screens show half the numbers at a time, or full horizontal scroll on 'all'. */
+  const [half, setHalf] = useState<'lo' | 'hi' | 'all'>('lo');
   const { roulette, chips, stagedBet } = state;
   const me = state.lobby?.yourPlayerId;
   const wager = wagering(state);
@@ -92,9 +121,69 @@ export function RouletteHud({ state }: { state: CasinoState }) {
     staked.set(key, (staked.get(key) ?? 0) + bet.amount);
   }
   const totalStaked = mine.reduce((n, b) => n + b.amount, 0);
+  const rebetTotal = rouletteRebetTotal(state);
+  const locked = moving || closed;
+
+  /** Lays my chips on every spot a second time. */
+  const double = () => {
+    const spots = new Map<string, { bet: BetSelection; amount: number }>();
+    for (const bet of mine) {
+      const key = selectionKey(bet);
+      const spot = spots.get(key) ?? { bet: { betType: bet.betType, numbers: bet.numbers }, amount: 0 };
+      spot.amount += bet.amount;
+      spots.set(key, spot);
+    }
+    const before = casinoStore.getState().stagedBet;
+    for (const { bet, amount } of spots.values()) {
+      // A spot holding more than one maximum chip is repeated in pieces.
+      for (let left = amount; left >= summary.minBet; ) {
+        const piece = summary.maxBet > 0 ? Math.min(left, summary.maxBet) : left;
+        casinoStore.getState().setStake(piece);
+        casinoStore.getState().placeRouletteBet(bet.betType, bet.numbers);
+        left -= piece;
+      }
+    }
+    casinoStore.getState().setStake(before);
+  };
   const myResults = result?.bets.filter((b) => b.playerId === me) ?? [];
   const paid = myResults.reduce((n, b) => n + b.payout, 0);
   const risked = myResults.reduce((n, b) => n + b.amount, 0);
+
+  const pickInsideNumber = (n: number) => {
+    if (insideMode === 'STRAIGHT') {
+      setSplitAnchor(null);
+      setSelected({ betType: 'STRAIGHT', numbers: [n] });
+      return;
+    }
+    if (insideMode === 'SPLIT') {
+      if (splitAnchor === null || splitAnchor === n || !isLegalRouletteBet('SPLIT', [splitAnchor, n])) {
+        setSplitAnchor(n);
+        return;
+      }
+      const nums = normalizeBetNumbers('SPLIT', [splitAnchor, n]);
+      setSplitAnchor(null);
+      setSelected({ betType: 'SPLIT', numbers: nums });
+      return;
+    }
+    if (insideMode === 'STREET') {
+      setSplitAnchor(null);
+      const nums = n === 0 ? [0, 1, 2] : (() => {
+        const base = Math.floor((n - 1) / 3) * 3 + 1;
+        return [base, base + 1, base + 2];
+      })();
+      setSelected({ betType: 'STREET', numbers: nums });
+      return;
+    }
+    // CORNER
+    setSplitAnchor(null);
+    if (n === 0) {
+      setSelected({ betType: 'CORNER', numbers: [0, 1, 2, 3] });
+      return;
+    }
+    const rowTop = n % 3 === 0 ? n - 1 : n;
+    const base = rowTop > 33 ? rowTop - 3 : rowTop;
+    setSelected({ betType: 'CORNER', numbers: [base, base + 1, base + 3, base + 4] });
+  };
 
   const spot = (bet: BetSelection, label: string, className: string) => {
     const key = selectionKey(bet);
@@ -120,8 +209,26 @@ export function RouletteHud({ state }: { state: CasinoState }) {
           : (OUTSIDE_LABEL[betType] ?? betType),
       className
     );
-  const straight = (n: number) =>
-    spot({ betType: 'STRAIGHT', numbers: [n] }, String(n), `rfelt__spot--${colorOf(n).toLowerCase()}`);
+  const straight = (n: number) => {
+    const isHighlighted =
+      (selected !== null && selected.numbers.includes(n)) ||
+      (insideMode === 'SPLIT' && splitAnchor === n);
+    const straightKey = selectionKey({ betType: 'STRAIGHT', numbers: [n] });
+    const insideTotal = mine
+      .filter((b) => b.numbers.includes(n) && (b.betType === 'STRAIGHT' || b.betType === insideMode))
+      .reduce((s, b) => s + b.amount, 0);
+    return (
+      <Spot
+        key={straightKey}
+        bet={{ betType: 'STRAIGHT', numbers: [n] }}
+        label={String(n)}
+        className={`rfelt__spot--${colorOf(n).toLowerCase()}${n > 18 ? ' rfelt__spot--hi' : n > 0 ? ' rfelt__spot--lo' : ''}${splitAnchor !== null && insideMode === 'SPLIT' && isLegalRouletteBet('SPLIT', [splitAnchor, n]) ? ' rfelt__spot--neighbor' : ''}`}
+        selected={isHighlighted}
+        staked={staked.get(straightKey) ?? insideTotal}
+        onSelect={() => pickInsideNumber(n)}
+      />
+    );
+  };
 
   return (
     <div className="roulettehud">
@@ -146,7 +253,48 @@ export function RouletteHud({ state }: { state: CasinoState }) {
         </p>
       )}
 
-      <div className="rfelt" role="group" aria-label="European roulette layout">
+      <div className="rtools rtools--inside" role="group" aria-label="Inside bet mode">
+        <span className="rtools__label">Inside bet:</span>
+        {INSIDE_MODES.map((m) => (
+          <button
+            key={m.mode}
+            type="button"
+            className="btn btn--small"
+            aria-pressed={insideMode === m.mode}
+            onClick={() => {
+              setInsideMode(m.mode);
+              setSplitAnchor(null);
+            }}
+          >
+            {m.label} ({m.odds})
+          </button>
+        ))}
+        {insideMode === 'SPLIT' && splitAnchor !== null && (
+          <span className="rtools__hint">Tap adjacent number to {splitAnchor}</span>
+        )}
+      </div>
+
+      <div className="rpager" role="group" aria-label="Numbers shown">
+        {(
+          [
+            ['lo', '1 to 18'],
+            ['hi', '19 to 36'],
+            ['all', 'All 1–36'],
+          ] as const
+        ).map(([id, label]) => (
+          <button
+            key={id}
+            type="button"
+            className="btn btn--small"
+            aria-pressed={half === id}
+            onClick={() => setHalf(id)}
+          >
+            {label}
+          </button>
+        ))}
+      </div>
+
+      <div className={`rfelt rfelt--${half}`} role="group" aria-label="European roulette layout">
         <div className="rfelt__zero">{straight(0)}</div>
         <div className="rfelt__numbers">
           {ROWS.map((row) => COLUMNS.map((c) => straight(c * 3 + row.offset)))}
@@ -161,6 +309,45 @@ export function RouletteHud({ state }: { state: CasinoState }) {
             )
           )}
         </div>
+      </div>
+
+      <div className="rtools" role="group" aria-label="Bet controls">
+        <button
+          type="button"
+          className="btn btn--small"
+          disabled={locked || totalStaked === 0}
+          title="Take back the last chip"
+          onClick={() => casinoStore.getState().rouletteUndoBet()}
+        >
+          Undo
+        </button>
+        <button
+          type="button"
+          className="btn btn--small"
+          disabled={locked || totalStaked === 0}
+          title="Take every chip off the felt"
+          onClick={() => casinoStore.getState().rouletteClearBets()}
+        >
+          Clear bets
+        </button>
+        <button
+          type="button"
+          className="btn btn--small"
+          disabled={moving || rebetTotal === 0 || rebetTotal > chips || totalStaked > 0}
+          title={rebetTotal > 0 ? `Repeat ${formatChips(rebetTotal)} from your last spin` : 'No previous bets yet'}
+          onClick={() => casinoStore.getState().rouletteRebet()}
+        >
+          Rebet
+        </button>
+        <button
+          type="button"
+          className="btn btn--small"
+          disabled={locked || totalStaked === 0 || totalStaked > chips}
+          title="Double every bet on the layout"
+          onClick={double}
+        >
+          2× Double
+        </button>
       </div>
 
       <div className="tablehud__row">

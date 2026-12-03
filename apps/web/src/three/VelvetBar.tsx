@@ -1,9 +1,10 @@
 'use client';
 
 import { useFrame } from '@react-three/fiber';
-import { useRef } from 'react';
+import { useMemo, useRef } from 'react';
 import * as THREE from 'three';
-import { useCasinoStore } from '../store/useCasinoStore';
+import { casinoStore, useCasinoStore } from '../store/useCasinoStore';
+import { DrinkGlass } from './drinks';
 import { Instances, Placement } from './instancing';
 import {
   glow,
@@ -16,10 +17,10 @@ import {
   UNIT_PLANE,
   UNIT_SPHERE,
 } from './materials';
-import { CRIMSON, GOLD, NoirFigure, Plate, Spot } from './primitives';
+import { FigureAnimator, GOLD, NoirFigure, Plate, Spot } from './primitives';
 import { RoomMood } from './roomMood';
 import { amberGlowTexture, marqueeTexture } from './textures';
-import { BAR } from './world/layout';
+import { BAR, BAR_STOOL_Z } from './world/layout';
 
 const BOTTLE_COLORS = ['#8c1c13', '#c9862b', '#1f5f45', '#d9b86c', '#4b1d4f'];
 /** Top surface of the counter. */
@@ -134,28 +135,283 @@ function Marquee({ accent }: { accent: string }) {
   );
 }
 
+/** Seconds into a served order at which each beat of the routine begins. */
+const SERVE = { fetch: 0.9, turn: 1.6, shake: 2.2, pour: 3.6, slide: 4.4, done: 5.4 } as const;
+/** Where a glass waits when its guest is not on a bar stool. */
+const PICKUP_Z = 0.6;
+/** The customer side of the counter top, in the bar's frame. */
+const SERVE_X = -0.24;
+
+const smooth = (t: number) => {
+  const k = Math.min(1, Math.max(0, t));
+  return k * k * (3 - 2 * k);
+};
+
+/**
+ * Between orders the barkeep runs the house cocktail on a loop: polish a glass,
+ * fetch a bottle from the shelf, pour, shake hard over the shoulder, strain into
+ * a coupe, then wipe down the counter.
+ */
+const ROUTINE = [
+  ['polish', 4.5],
+  ['fetch', 1.4],
+  ['pour', 2.4],
+  ['shake', 2.8],
+  ['strain', 1.8],
+  ['wipe', 3.6],
+] as const;
+type RoutineStep = (typeof ROUTINE)[number][0];
+const ROUTINE_LENGTH = ROUTINE.reduce((n, [, d]) => n + d, 0);
+
+export function routineAt(t: number): { step: RoutineStep; k: number; local: number } {
+  let x = ((t % ROUTINE_LENGTH) + ROUTINE_LENGTH) % ROUTINE_LENGTH;
+  for (const [step, length] of ROUTINE) {
+    if (x < length) return { step, k: x / length, local: x };
+    x -= length;
+  }
+  return { step: 'polish', k: 0, local: 0 };
+}
+
+/** The serving lane for an order: the guest's own stool, else the pickup spot. */
+function serveLane(playerId: string): number {
+  const { loungeOccupancy, myLoungeSpotId, lobby } = casinoStore.getState();
+  const spot =
+    playerId === lobby?.yourPlayerId
+      ? myLoungeSpotId
+      : Object.values(loungeOccupancy).find((o) => o.playerId === playerId)?.spotId;
+  const match = spot?.match(/^bar-stool-(\d)$/);
+  return match ? BAR_STOOL_Z[Number(match[1])] ?? PICKUP_Z : PICKUP_Z;
+}
+
+/**
+ * The barkeep: polishes glasses between orders; on a new order turns to the
+ * bottles, shakes, pours and slides the glass down the counter to its guest.
+ */
 function Bartender() {
+  const lastDrink = useCasinoStore((s) => s.barDrinks.at(-1));
   const root = useRef<THREE.Group>(null);
-  const arm = useRef<THREE.Group>(null);
-  useFrame(({ clock }) => {
-    const t = clock.elapsedTime;
-    if (root.current) root.current.position.z = Math.sin(t * 0.35) * 1.8;
-    if (arm.current) {
-      arm.current.position.y = 1.28 + Math.sin(t * 13) * 0.035;
-      arm.current.rotation.z = Math.sin(t * 6) * 0.2;
+  const facing = useRef<THREE.Group>(null);
+  const served = useRef<THREE.Group>(null);
+  const shaker = useRef<THREE.Group>(null);
+  const glass = useRef<THREE.Group>(null);
+  const bottle = useRef<THREE.Group>(null);
+  const coupe = useRef<THREE.Group>(null);
+  const fill = useRef<THREE.Mesh>(null);
+  const order = useRef({ ts: lastDrink?.ts ?? 0, start: -99, fromZ: 0, toZ: PICKUP_Z, bottleZ: 0 });
+  const clock = useRef(0);
+
+  useFrame((_, rawDt) => {
+    const dt = Math.min(rawDt, 0.1);
+    clock.current += dt;
+    const t = clock.current;
+    const o = order.current;
+    const drink = casinoStore.getState().barDrinks.at(-1);
+    if (drink && drink.ts !== o.ts) {
+      o.ts = drink.ts;
+      o.start = t;
+      o.fromZ = root.current?.position.z ?? 0;
+      o.toZ = serveLane(drink.playerId);
+      // A bottle on the shelf behind, toward where the guest sits.
+      o.bottleZ = Math.max(-2.6, Math.min(2.6, o.toZ * 0.6));
+    }
+    const since = t - o.start;
+    const busy = since >= 0 && since < SERVE.done;
+    const r = root.current;
+    if (r) {
+      // Idle drift along the well; during an order, to the bottles then to the lane.
+      const idleZ = Math.sin(t * 0.22) * 1.3;
+      const z = !busy
+        ? r.position.z + (idleZ - r.position.z) * (1 - Math.exp(-1.5 * dt))
+        : since < SERVE.fetch
+          ? o.fromZ + (o.bottleZ - o.fromZ) * smooth(since / SERVE.fetch)
+          : since < SERVE.shake
+            ? o.bottleZ
+            : o.bottleZ + (o.toZ - o.bottleZ) * smooth((since - SERVE.shake) / (SERVE.pour - SERVE.shake));
+      r.position.z = z;
+    }
+    const idle = routineAt(t);
+    if (facing.current) {
+      // π/2 faces the counter (-x); -π/2 faces the bottles behind.
+      const toShelf = busy ? since > 0.25 && since < SERVE.turn : idle.step === 'fetch' && idle.k > 0.1 && idle.k < 0.75;
+      const goal = toShelf ? -Math.PI / 2 : Math.PI / 2;
+      facing.current.rotation.y += (goal - facing.current.rotation.y) * (1 - Math.exp(-7 * dt));
+    }
+    const mixing = idle.step === 'pour' || idle.step === 'shake' || idle.step === 'strain';
+    if (shaker.current) shaker.current.visible = busy ? since > SERVE.turn : mixing;
+    if (glass.current) glass.current.visible = !busy && idle.step === 'polish';
+    if (bottle.current) bottle.current.visible = !busy && (idle.step === 'pour' || (idle.step === 'fetch' && idle.k > 0.45));
+    if (coupe.current) coupe.current.visible = !busy && (idle.step === 'strain' || idle.step === 'wipe' || idle.step === 'pour' || idle.step === 'shake');
+    if (fill.current) {
+      const level = idle.step === 'strain' ? smooth((idle.k - 0.25) / 0.6) : idle.step === 'wipe' ? 1 : 0;
+      fill.current.visible = level > 0.02;
+      fill.current.scale.y = Math.max(0.001, level) * 0.05;
+      fill.current.position.y = 0.112 + level * 0.025;
+    }
+    // The served glass: appears on the pour, then slides down the counter.
+    const g = served.current;
+    if (g) {
+      const me = casinoStore.getState().lobby?.yourPlayerId;
+      const pickedUp = Boolean(drink && drink.playerId === me && since >= SERVE.done);
+      g.visible = Boolean(drink) && !pickedUp && (!busy || since > SERVE.pour);
+      const k = busy ? smooth((since - SERVE.slide) / (SERVE.done - SERVE.slide)) : 1;
+      const fromZ = o.toZ;
+      g.position.set(SERVE_X + (busy && since < SERVE.slide ? 0.12 : 0), TOP, fromZ);
+      if (busy && since >= SERVE.slide) {
+        // Slid in from a little way up the counter, as if pushed across.
+        g.position.z = fromZ + (1 - k) * 0.9;
+        g.position.x = SERVE_X + (1 - k) * 0.12;
+      }
     }
   });
+
+  const animate = useMemo<FigureAnimator>(
+    () => (rig) => {
+      const since = clock.current - order.current.start;
+      const busy = since >= 0 && since < SERVE.done;
+      const [left, right] = rig.arms;
+      if (!busy) {
+        const t = clock.current;
+        const { step, k, local } = routineAt(t);
+        rig.smile = 0.3;
+        const ease = smooth(local / 0.35);
+        if (step === 'polish') {
+          // A glass in one hand, the cloth going round it in the other.
+          right.shoulder?.rotation.set(1.0 + Math.sin(t * 3.2) * 0.1, 0, 0.12 + Math.cos(t * 3.2) * 0.1);
+          right.elbow?.rotation.set(1.3, 0, 0);
+          left.shoulder?.rotation.set(0.95, 0, -0.18);
+          left.elbow?.rotation.set(1.4, 0, 0);
+          if (rig.head) rig.head.rotation.x = -0.25;
+        } else if (step === 'fetch') {
+          // Up to the shelf for the bottle, and back.
+          const reach = Math.sin(Math.PI * Math.min(1, k * 1.15));
+          left.shoulder?.rotation.set(0.15 + 2.2 * reach, 0, -0.15);
+          left.elbow?.rotation.set(0.25 + 0.3 * reach, 0, 0);
+          if (rig.head) rig.head.rotation.x = 0.25 * reach;
+        } else if (step === 'pour') {
+          // Shaker tin held low in the right; the bottle tipped over it from the left.
+          right.shoulder?.rotation.set(0.95, 0, 0.32);
+          right.elbow?.rotation.set(1.05, 0, 0);
+          const tip = smooth((k - 0.1) / 0.25) * (1 - smooth((k - 0.8) / 0.18));
+          left.shoulder?.rotation.set(1.25 + 0.2 * tip, 0, -0.05);
+          left.elbow?.rotation.set(1.05, 0, 0);
+          if (left.hand) left.hand.rotation.z = 1.9 * tip;
+          if (rig.head) rig.head.rotation.x = -0.35;
+        } else if (step === 'shake') {
+          // Both hands on the tin over the shoulder, working it hard, bouncing with it.
+          const shake = Math.sin(local * 26) * 0.26 * ease;
+          right.shoulder?.rotation.set(1.85 + shake, 0, 0.2);
+          right.elbow?.rotation.set(1.55, 0, 0);
+          left.shoulder?.rotation.set(1.7 + shake, 0, -0.32);
+          left.elbow?.rotation.set(1.65, 0, 0);
+          if (rig.body) {
+            rig.body.position.y += Math.abs(shake) * 0.04;
+            rig.body.rotation.z = shake * 0.08;
+          }
+          if (rig.head) rig.head.rotation.set(0.12, -0.35, 0.06);
+          rig.smile = 0.8;
+        } else if (step === 'strain') {
+          // Tin tipped over the coupe.
+          right.shoulder?.rotation.set(1.2, 0, 0.12);
+          right.elbow?.rotation.set(0.6, 0, 0);
+          if (right.hand) right.hand.rotation.z = -1.6 * smooth(k / 0.25);
+          left.shoulder?.rotation.set(0.85, 0, -0.1);
+          left.elbow?.rotation.set(1.2, 0, 0);
+          if (rig.head) rig.head.rotation.x = -0.4;
+        } else {
+          // Wiping the counter in wide circles, then a nod to the room.
+          const a = local * 4.2;
+          right.shoulder?.rotation.set(0.85 + Math.sin(a) * 0.15, 0, 0.1 + Math.cos(a) * 0.18);
+          right.elbow?.rotation.set(0.75 + Math.cos(a) * 0.1, 0, 0);
+          left.shoulder?.rotation.set(0.3, 0, -0.12);
+          left.elbow?.rotation.set(0.9, 0, 0);
+          if (rig.body) rig.body.rotation.x = -0.1;
+          if (rig.head) rig.head.rotation.set(-0.15 + 0.15 * smooth((k - 0.7) / 0.2), 0.4 * smooth((k - 0.7) / 0.2), 0);
+          rig.smile = 0.3 + 0.5 * smooth((k - 0.7) / 0.2);
+        }
+        return;
+      }
+      if (since < SERVE.turn) {
+        // Reaching up for the bottle.
+        const k = smooth((since - 0.5) / 0.5) * (1 - smooth((since - 1.35) / 0.25));
+        right.shoulder?.rotation.set(0.1 + 2.3 * k, 0, 0.1);
+        right.elbow?.rotation.set(0.2 + 0.2 * k, 0, 0);
+        return;
+      }
+      if (since < SERVE.pour) {
+        // Both hands on the shaker over the shoulder, working it hard.
+        const shake = Math.sin(since * 24) * 0.22;
+        right.shoulder?.rotation.set(1.7 + shake, 0, 0.2);
+        right.elbow?.rotation.set(1.5, 0, 0);
+        left.shoulder?.rotation.set(1.55 + shake, 0, -0.3);
+        left.elbow?.rotation.set(1.6, 0, 0);
+        if (rig.body) rig.body.position.y += Math.abs(shake) * 0.03;
+        return;
+      }
+      if (since < SERVE.slide) {
+        // Pouring: shaker tipped over the glass.
+        right.shoulder?.rotation.set(1.15, 0, 0.15);
+        right.elbow?.rotation.set(0.55, 0, 0);
+        if (right.hand) right.hand.rotation.z = -1.5 * smooth((since - SERVE.pour) / 0.3);
+        return;
+      }
+      // Sending the glass on its way.
+      const k = smooth((since - SERVE.slide) / 0.5);
+      right.shoulder?.rotation.set(1.0 + 0.4 * k, 0, 0.1);
+      right.elbow?.rotation.set(0.9 - 0.7 * k, 0, 0);
+    },
+    []
+  );
+
   return (
-    <group ref={root} position={[1.1, 0, 0]}>
-      {/* Turned to face the counter, toward -x. */}
-      <group rotation={[0, Math.PI / 2, 0]}>
-        <NoirFigure preset="broker" />
-        <group ref={arm} position={[0.12, 1.28, -0.36]}>
-          <mesh geometry={SHAKER} material={MAT.chrome} rotation={[0.5, 0, 0.3]} />
+    <>
+      <group ref={root} position={[1.1, 0, 0]}>
+        {/* Turned to face the counter, toward -x. */}
+        <group ref={facing} rotation={[0, Math.PI / 2, 0]}>
+          <NoirFigure
+            preset="bartender"
+            seed="barkeep"
+            animate={animate}
+            rightHand={
+              <>
+                <group ref={shaker} position={[0, -0.08, -0.02]} rotation={[Math.PI, 0, 0]}>
+                  <mesh geometry={SHAKER} material={MAT.chrome} scale={0.8} position={[0, -0.14, 0]} />
+                </group>
+                <group ref={glass} position={[0, -0.09, -0.03]} rotation={[Math.PI, 0, 0]}>
+                  <mesh geometry={STEM_GLASS} material={MAT.glass} position={[0, -0.12, 0]} />
+                </group>
+              </>
+            }
+            leftHand={
+              <group ref={bottle} position={[0, -0.09, -0.02]} rotation={[Math.PI, 0, 0]} visible={false}>
+                <mesh geometry={BOTTLE} material={MAT.brass} scale={[0.75, 0.34, 0.75]} position={[0, -0.18, 0]} />
+              </group>
+            }
+          />
+        </group>
+        <Plate lines={[{ text: 'The Barkeep', color: GOLD, size: 28, serif: true }]} position={[0, 2.12, 0]} width={0.7} />
+        {/* The house cocktail, built on the counter in front of the barkeep. */}
+        <group ref={coupe} position={[-0.78, TOP, 0.1]} visible={false}>
+          <mesh geometry={STEM_GLASS} material={MAT.glass} />
+          <mesh ref={fill} geometry={UNIT_CYLINDER} material={glow('#c8323f', 0.9)} scale={[0.04, 0.001, 0.04]} position={[0, 0.112, 0]} />
         </group>
       </group>
-      <Plate lines={[{ text: 'The Barkeep', color: GOLD, size: 28, serif: true }]} position={[0, 2.12, 0]} width={0.7} />
-    </group>
+      {lastDrink && (
+        <group ref={served} position={[SERVE_X, TOP, PICKUP_Z]}>
+          <mesh geometry={UNIT_CYLINDER} material={MAT.brass} position={[0, 0.003, 0]} scale={[0.055, 0.005, 0.055]} />
+          <group scale={1.25}>
+            <DrinkGlass drink={lastDrink.drinkId} />
+          </group>
+          <Plate
+            lines={[
+              { text: lastDrink.drinkName, color: GOLD, size: 28, serif: true },
+              { text: `for ${lastDrink.displayName}`, color: '#b9b4ab', size: 22 },
+            ]}
+            position={[0, 0.48, 0]}
+            width={0.8}
+          />
+        </group>
+      )}
+    </>
   );
 }
 
@@ -225,7 +481,6 @@ const COUNTER_WARE = (() => {
 })();
 
 export function VelvetBar({ mood }: { mood: RoomMood }) {
-  const lastDrink = useCasinoStore((s) => s.barDrinks.at(-1));
   const trim = gold(mood.accent);
   return (
     <group position={[BAR.x, 0, BAR.z]}>
@@ -266,19 +521,6 @@ export function VelvetBar({ mood }: { mood: RoomMood }) {
       <Instances geometry={UNIT_BOX} material={trim} items={COUNTER_WARE.rails} />
       <Instances geometry={UNIT_CYLINDER} material={trim} items={COUNTER_WARE.rods} />
 
-      {lastDrink && (
-        <group position={[-0.2, TOP, 0.6]}>
-          <mesh geometry={STEM_GLASS} material={glow(CRIMSON, 0.6)} />
-          <Plate
-            lines={[
-              { text: lastDrink.drinkName, color: GOLD, size: 28, serif: true },
-              { text: `for ${lastDrink.displayName}`, color: '#b9b4ab', size: 22 },
-            ]}
-            position={[0, 0.44, 0]}
-            width={0.8}
-          />
-        </group>
-      )}
       <Spot
         position={[-1.6, 4.6, 0]}
         target={[0, 1.1, 0]}

@@ -52,6 +52,54 @@ export interface BetSelection {
   numbers: number[];
 }
 
+const INSIDE_COUNT: Partial<Record<RouletteBetKind, number>> = {
+  STRAIGHT: 1,
+  SPLIT: 2,
+  STREET: 3,
+  CORNER: 4,
+};
+
+export const isInsideBet = (betType: RouletteBetKind): boolean => betType in INSIDE_COUNT;
+
+/** Inside bets name their numbers in ascending order; outside bets name none. */
+export const normalizeBetNumbers = (
+  betType: RouletteBetKind,
+  numbers: readonly number[]
+): number[] => (isInsideBet(betType) ? [...new Set(numbers)].sort((a, b) => a - b) : []);
+
+/** Neighbours on the felt: three columns, zero touching the first row. */
+function touching(a: number, b: number): boolean {
+  if (a === 0 || b === 0) return a !== b && Math.max(a, b) <= 3;
+  const column = (n: number) => (n - 1) % 3;
+  const row = (n: number) => Math.floor((n - 1) / 3);
+  return Math.abs(column(a) - column(b)) + Math.abs(row(a) - row(b)) === 1;
+}
+
+/** The same layout rules as the house's `validateRouletteBet`. */
+export function isLegalRouletteBet(betType: RouletteBetKind, numbers: readonly number[]): boolean {
+  if (!isInsideBet(betType)) return true;
+  const sorted = normalizeBetNumbers(betType, numbers);
+  if (sorted.length !== INSIDE_COUNT[betType]) return false;
+  if (!sorted.every((n) => Number.isInteger(n) && n >= 0 && n <= 36)) return false;
+  const [a = 0, b = 0, c = 0, d = 0] = sorted;
+  switch (betType) {
+    case 'SPLIT':
+      return touching(a, b);
+    case 'STREET':
+      return (
+        (a === 0 && ((b === 1 && c === 2) || (b === 2 && c === 3))) ||
+        (a >= 1 && a % 3 === 1 && b === a + 1 && c === a + 2)
+      );
+    case 'CORNER':
+      return (
+        (a === 0 && b === 1 && c === 2 && d === 3) ||
+        (a >= 1 && a % 3 !== 0 && b === a + 1 && c === a + 3 && d === a + 4)
+      );
+    default:
+      return true;
+  }
+}
+
 export const selectionKey = (s: BetSelection): string => `${s.betType}:${s.numbers.join(',')}`;
 
 export function selectionLabel(s: BetSelection): string {

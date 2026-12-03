@@ -6,7 +6,10 @@ import * as THREE from 'three';
 import { CHIP_COLOR } from './chipAnimation';
 import { Instances, Placement } from './instancing';
 import { glow, gold, MAT, standard, TINTED, UNIT_BOX, UNIT_CYLINDER, UNIT_PLANE } from './materials';
-import { chipGeometry } from './primitives';
+import { CHIP_STEP, chipGeometry, withChipSpots } from './primitives';
+
+/** Instanced chips, spots and all. */
+const CHIP_TINT = withChipSpots(TINTED.chip, 'tinted');
 import { feltTexture, FeltGame } from './textures';
 import { TablePlacement } from './world/layout';
 
@@ -15,12 +18,12 @@ export const LAMP_Y = 3.12;
 const CEILING_Y = 6.4;
 
 /** Upper half of a tube lying along x: the classic green glass shade. */
-const SHADE = (() => {
+export const SHADE = (() => {
   const g = new THREE.CylinderGeometry(0.19, 0.19, 1, 24, 1, true, 0, Math.PI);
   g.rotateZ(Math.PI / 2);
   return g;
 })();
-const SHADE_CAP = (() => {
+export const SHADE_CAP = (() => {
   const g = new THREE.CircleGeometry(0.19, 20, 0, Math.PI);
   g.rotateY(Math.PI / 2);
   return g;
@@ -120,10 +123,16 @@ const TRAY_STOCK: Placement[] = TRAY_COLUMNS.flatMap((value, column) =>
   Array.from({ length: TRAY_CHIPS }, (_, i): Placement => ({
     position: [(column - (TRAY_COLUMNS.length - 1) / 2) * 0.062, 0.03, (i - (TRAY_CHIPS - 1) / 2) * 0.0145],
     rotation: [Math.PI / 2, 0, 0],
-    scale: [0.52, 0.8, 0.52],
+    scale: [0.64, 1.5, 0.64],
     color: CHIP_COLOR[value],
   }))
 );
+
+/** Where cards leave the shoe, in world space. */
+export function shoePosition(table: TablePlacement): [number, number, number] {
+  const kit = DEALER_KIT[table.gameType as FeltGame] ?? DEALER_KIT.poker;
+  return [table.x + kit.shoeX, table.feltY + 0.12, table.z + kit.shoeZ + 0.12];
+}
 
 export function DealerKit({ table, accent }: { table: TablePlacement; accent: string }) {
   const kit = DEALER_KIT[table.gameType as FeltGame];
@@ -135,7 +144,7 @@ export function DealerKit({ table, accent }: { table: TablePlacement; accent: st
         {[-0.09, 0.09].map((side) => (
           <mesh key={side} geometry={UNIT_BOX} material={trim} position={[0, 0.014, side]} scale={[0.68, 0.028, 0.012]} />
         ))}
-        <Instances geometry={chipGeometry} material={TINTED.chip} items={TRAY_STOCK} />
+        <Instances geometry={chipGeometry} material={CHIP_TINT} items={TRAY_STOCK} />
       </group>
       {/* The card shoe, tipped toward the dealer's hand. */}
       <group position={[kit.shoeX, 0, kit.shoeZ]} rotation={[0, kit.shoeX > 0 ? -0.5 : 0.5, 0]}>
@@ -204,7 +213,7 @@ export function TableChips({ piles }: { piles: readonly ChipPile[] }) {
     () =>
       piles.flatMap((pile) =>
         pile.chips.map((value, i): Placement => ({
-          position: [pile.x, pile.y + 0.01 + i * 0.018, pile.z],
+          position: [pile.x, pile.y + 0.005 + i * CHIP_STEP, pile.z],
           // A slight twist keeps the stack from looking machined.
           rotation: [0, (i * 1.7) % Math.PI, 0],
           color: CHIP_COLOR[value] ?? '#d4af37',
@@ -213,5 +222,5 @@ export function TableChips({ piles }: { piles: readonly ChipPile[] }) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [key]
   );
-  return <Instances geometry={chipGeometry} material={TINTED.chip} items={items} capacity={200} />;
+  return <Instances geometry={chipGeometry} material={CHIP_TINT} items={items} capacity={200} />;
 }

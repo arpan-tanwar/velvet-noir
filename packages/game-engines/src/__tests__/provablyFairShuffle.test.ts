@@ -120,3 +120,17 @@ describe('Provably Fair Cryptographic Shuffle (HMAC-SHA512 + Fisher-Yates)', () 
     expect(chiSq).toBeLessThan(95);
   });
 });
+
+describe('client seed control characters (server, browser and mini-games agree)', () => {
+  it('replaces newlines / control characters with a space everywhere a seed is mixed in', async () => {
+    const { sanitizeClientSeed } = await import('../crypto/provablyFairShuffle');
+    const { sanitizeClientSeedWeb, concatenateClientSeedsWeb } = await import('../crypto/verifyFairWeb');
+    const { resolveFairSeed } = await import('../crypto/pureFairRng');
+    const raw = 'line one\r\nline\ttwo\u0000';
+    expect(sanitizeClientSeed(raw, 'fb')).toBe('line one line two');
+    expect(sanitizeClientSeedWeb(raw, 'fb')).toBe('line one line two');
+    expect(resolveFairSeed({ clientSeed: raw }, 'fb').clientSeed).toBe('line one line two');
+    const seats = [{ seatIndex: 0, playerId: 'p', clientSeed: raw }];
+    expect(concatenateClientSeedsWeb(seats)).toBe(concatenateClientSeeds(seats));
+  });
+});

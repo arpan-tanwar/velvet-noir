@@ -81,6 +81,7 @@ export enum TableActionType {
   ROULETTE_PLACE_BET = 23,
   ROULETTE_CLEAR_BETS = 24,
   ROULETTE_SPIN = 25,
+  BJ_SURRENDER = 26,
 }
 
 export enum RouletteBetType {

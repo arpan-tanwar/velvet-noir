@@ -70,6 +70,7 @@ const lobby = (seatedTableId: string | null = null): LobbyStateEvent => ({
   tables: [table('tp', 'teen-patti'), table('bj', 'blackjack'), table('s1', 'slots')],
   yourPlayerId: 'me',
   yourChips: 5000,
+  yourCash: 120,
   freeSpinsRemaining: 3,
 });
 
@@ -263,5 +264,214 @@ describe('casino store', () => {
     net.last('join_lobby').ack?.({ event: 'join_lobby', seq: 2, serverTs: 0 });
     expect(net.names()).toEqual(['join_lobby', 'sync_state']);
     expect(net.last('join_lobby').payload).toMatchObject({ roomCode: 'VN-77', password: 'pw' });
+  });
+});
+
+describe('accounts, store and moderation online', () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const reply = (body: object, ok = true) =>
+    vi.fn().mockResolvedValue({ ok, json: async () => body });
+  const purchased = {
+    playerId: 'me',
+    bundleId: 'founders-velvet-pack',
+    mode: 'cash',
+    granted: true,
+    chipsGranted: 25_000,
+    vipPassTier: 'silver',
+    newlyUnlockedCosmetics: ['red-velvet-deck'],
+    newBalance: 30_000,
+    cashSpent: 50,
+    cashBalance: 70,
+    ts: 7,
+  };
+
+  it('keeps my public wallet apart from a private room stack', () => {
+    const { net, store } = joined();
+    expect(store.getState()).toMatchObject({ chips: 5000, walletChips: 5000 });
+    net.receive('lobby_state', {
+      ...lobby(),
+      roomCode: 'VN-9',
+      lobbyType: 'private',
+      yourChips: 800,
+      walletChips: 42_000,
+      accountHandle: 'vesper',
+    });
+    expect(store.getState()).toMatchObject({
+      chips: 800,
+      walletChips: 42_000,
+      accountHandle: 'vesper',
+    });
+    store.getState().upgradeVip('silver');
+    net.receive('vip_status', { playerId: 'me', vipTier: 'silver', previousTier: 'bronze', ts: 1 });
+    expect(store.getState()).toMatchObject({
+      chips: 800,
+      walletChips: 32_000,
+      vipPassTier: 'silver',
+      lastBalanceDelta: { amount: -10_000 },
+    });
+  });
+
+  it('applies a purchase once, whether it arrives by REST, socket or both', async () => {
+    const { net, store } = joined();
+    store.setState({ profile: { ...store.getState().profile, sessionToken: 't' } });
+    const fetcher = reply(purchased);
+    vi.stubGlobal('fetch', fetcher);
+    await store.getState().purchaseStoreBundle('founders-velvet-pack');
+    // The house also reports the new standing; a bundle's pass must not be charged in chips.
+    net.receive('vip_status', { playerId: 'me', vipTier: 'silver', previousTier: 'bronze', ts: 6 });
+    net.receive('store_purchased', purchased);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(fetcher.mock.calls[0]![0]).toMatch(/\/api\/store\/checkout$/);
+    expect(fetcher.mock.calls[0]![1].headers['x-session-token']).toBe('t');
+    expect(JSON.parse(fetcher.mock.calls[0]![1].body)).toMatchObject({ bundleId: 'founders-velvet-pack', mode: 'cash' });
+    expect(store.getState()).toMatchObject({
+      chips: 30_000,
+      cashBalance: 70,
+      vipPassTier: 'silver',
+      storePending: null,
+      unlockedCosmetics: ['red-velvet-deck'],
+    });
+    expect(store.getState().lastBalanceDelta).toMatchObject({ amount: 25_000, kind: 'win' });
+    expect(store.getState().notices.filter((n) => n.text.includes('Velvet Chips'))).toHaveLength(1);
+  });
+
+  it('shows Velvet Cash from the floor, progression, wheel and missions', () => {
+    const { net, store } = joined();
+    expect(store.getState().cashBalance).toBe(120);
+    net.receive('progression_updated', {
+      playerId: 'me',
+      bankroll: 5000,
+      xp: 500,
+      xpLevel: 2,
+      xpToNextLevel: 100,
+      unlockedRooms: ['bronze-floor'],
+      newlyUnlockedRooms: [],
+      cashBalance: 135,
+      cashEarned: 15,
+      reason: 'hand-won',
+    });
+    expect(store.getState().cashBalance).toBe(135);
+    expect(store.getState().notices.some((n) => n.text.includes('+N$15 Velvet Cash'))).toBe(true);
+    net.receive('mission_claimed', {
+      playerId: 'me',
+      missionId: 'm1',
+      rewardChips: 100,
+      rewardXp: 0,
+      newBalance: 5100,
+      rewardCash: 10,
+      cashBalance: 145,
+      missions: [],
+      ts: 2,
+    });
+    expect(store.getState().cashBalance).toBe(145);
+  });
+
+  it('refuses an unaffordable pack locally with a clear message and never calls the house', async () => {
+    const { store } = joined();
+    const fetcher = vi.fn();
+    vi.stubGlobal('fetch', fetcher);
+    const res = await store.getState().purchaseStoreBundle('high-roller-vault');
+    expect(res.ok).toBe(false);
+    expect(res.error).toMatch(/N\$150 Velvet Cash \(you have N\$120\)/);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(store.getState().cashBalance).toBe(120);
+  });
+
+  it('a replayed unlock re-syncs balances without celebrating or charging twice', async () => {
+    const { store } = joined();
+    vi.stubGlobal('fetch', reply({ ...purchased, cashSpent: 0, duplicate: true }));
+    await expect(store.getState().purchaseStoreBundle('founders-velvet-pack')).resolves.toEqual({ ok: true, cashSpent: 0 });
+    expect(store.getState()).toMatchObject({ cashBalance: 70, chips: 30_000 });
+    expect(store.getState().notices.filter((n) => n.text.includes('unlocked'))).toHaveLength(0);
+  });
+
+  it('retries a lost checkout under the same request id', async () => {
+    const { store } = joined();
+    const fetcher = vi.fn().mockRejectedValue(new Error('down'));
+    vi.stubGlobal('fetch', fetcher);
+    await store.getState().purchaseStoreBundle('founders-velvet-pack');
+    await store.getState().purchaseStoreBundle('founders-velvet-pack');
+    const ids = fetcher.mock.calls.map((call) => JSON.parse(call[1].body).requestId);
+    expect(ids[0]).toBe(ids[1]);
+    expect(store.getState().storePending).toBeNull();
+  });
+
+  it('links an account, and rejoins as the card it recovers', async () => {
+    const { net, store } = joined();
+    vi.stubGlobal('fetch', reply({ handle: 'vesper', recoveryCode: 'AAAA-BBBB' }));
+    await expect(store.getState().linkAccount('Vesper', '1234')).resolves.toEqual({
+      ok: true,
+      recoveryCode: 'AAAA-BBBB',
+    });
+    vi.stubGlobal('fetch', reply({ message: 'No such account' }, false));
+    await expect(store.getState().recoverAccount('nobody', '1234')).resolves.toEqual({
+      ok: false,
+      error: 'No such account',
+    });
+    vi.stubGlobal('fetch', reply({ playerId: 'old', sessionToken: 'fresh', handle: 'vesper' }));
+    net.sent.length = 0;
+    await expect(store.getState().recoverAccount('AAAA-BBBB')).resolves.toEqual({ ok: true });
+    expect(net.names()).toEqual(['leave_lobby', 'join_lobby']);
+    expect(net.last('join_lobby').payload).toMatchObject({ playerId: 'old', sessionToken: 'fresh' });
+    expect(store.getState().accountHandle).toBe('vesper');
+  });
+
+  it('hides muted players and reported lines', () => {
+    const { net, store } = joined();
+    const line = (id: string, playerId: string) => ({
+      id,
+      roomCode: 'VN-1',
+      playerId,
+      displayName: playerId,
+      message: 'hi',
+      ts: 1,
+    });
+    net.receive('chat_message', line('1', 'rude'));
+    net.receive('chat_message', line('2', 'fine'));
+    store.getState().mutePlayer('me');
+    store.getState().mutePlayer('rude');
+    expect(store.getState().mutedPlayerIds).toEqual(['rude']);
+    net.receive('chat_message', line('3', 'rude'));
+    expect(store.getState().chatLog.map((m) => m.id)).toEqual(['2']);
+    expect(store.getState().bubbles.rude).toBeUndefined();
+    store.getState().reportChatMessage('2');
+    net.receive('chat_message', line('2', 'fine'));
+    expect(store.getState().chatLog).toEqual([]);
+    store.getState().unmutePlayer('rude');
+    net.receive('chat_message', line('4', 'rude'));
+    expect(store.getState().chatLog.map((m) => m.id)).toEqual(['4']);
+  });
+});
+
+describe('reserved seat', () => {
+  it('waits at the rail, then sits when the house frees the chair', () => {
+    const { net, store } = joined();
+    store.getState().requestSeat('tp', 0);
+    store.getState().confirmSit(1000);
+    store.getState().arriveAtSeat();
+    net.receive('seat_reserved', { tableId: 'tp', seatIndex: 0, status: 'waiting' });
+    net.last('sit_at_seat').ack?.({ ok: true });
+    expect(store.getState().table).toMatchObject({ mode: 'spectating' });
+    expect(store.getState().pendingSit).toBeNull();
+    net.receive('seat_reserved', { tableId: 'tp', seatIndex: 0, status: 'seated' });
+    expect(store.getState().table).toMatchObject({ mode: 'seated', seatIndex: 0 });
+    expect(store.getState().reservedSeat).toBeNull();
+  });
+
+  it('gives the chair back on walking away', () => {
+    const { net, store } = joined();
+    store.getState().requestSeat('tp', 0);
+    store.getState().confirmSit(1000);
+    store.getState().arriveAtSeat();
+    net.receive('seat_reserved', { tableId: 'tp', seatIndex: 0, status: 'waiting' });
+    store.getState().leaveTable();
+    expect(net.names()).toContain('leave_seat');
+    expect(store.getState().reservedSeat).toBeNull();
+    expect(store.getState().table).toBeNull();
   });
 });

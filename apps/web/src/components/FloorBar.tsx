@@ -1,21 +1,26 @@
 'use client';
 
 import type { GameKind } from '@velvet-noir/shared-events';
-import { useEffect, useRef, useState } from 'react';
+import { ReactNode, useEffect, useRef, useState } from 'react';
 import { heldDrink } from '../lib/cosmetics';
-import { uiStore } from '../store/uiStore';
+import { dailyWheelReady } from '../store/selectors';
+import { PanelId, uiStore, useUiStore } from '../store/uiStore';
 import { casinoStore, useCasinoStore } from '../store/useCasinoStore';
 import { firstOpenSeat } from '../three/world/layout';
+import { EmoteTray } from './EmoteTray';
 import { formatChips } from './format';
-import { EmoteIcon, GlassIcon, ListIcon } from './icons';
+import {
+  BookIcon,
+  CashierIcon,
+  EmoteIcon,
+  GlassIcon,
+  ListIcon,
+  MusicIcon,
+  WheelIcon,
+} from './icons';
+import { spotLabel, standUpFromLounge } from './show';
+import { useNow } from './useNow';
 
-// Codes must be space-free to pass server validation.
-const EMOTES: ReadonlyArray<[code: string, label: string]> = [
-  ['APPLAUSE', 'Applause'],
-  ['GASP', 'Gasp'],
-  ['CHEERS', 'Cheers'],
-  ['NICE_HAND', 'Nice hand'],
-];
 const ORDER: GameKind[] = ['teen-patti', 'poker', 'blackjack', 'roulette', 'slots'];
 const NAMES: Record<GameKind, string> = {
   roulette: 'Roulette',
@@ -204,6 +209,121 @@ function QuickSeat() {
           </button>
         );
       })}
+      {(
+        [
+          ['baccarat', 'Baccarat', 'Punto banco'],
+          ['dice', 'Noir Dice', 'Under · 7 · over'],
+          ['hilo', 'Hi-Lo', 'Card ladder'],
+        ] as const
+      ).map(([id, name, detail]) => (
+        <button
+          type="button"
+          key={id}
+          className="gamepill"
+          disabled={busy}
+          aria-label={`Play ${name}`}
+          title={`Play ${name}`}
+          onClick={() => uiStore.getState().openPanel(id)}
+        >
+          <strong>{name}</strong>
+          <span>{detail}</span>
+        </button>
+      ))}
+    </div>
+  );
+}
+
+function Tool({
+  panel,
+  label,
+  title,
+  dot,
+  children,
+}: {
+  panel: PanelId;
+  label: string;
+  title: string;
+  dot?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      className="hudbtn"
+      title={title}
+      onClick={() => uiStore.getState().openPanel(panel)}
+    >
+      {children}
+      <span className="hudbtn__label">{label}</span>
+      {dot && <span className="hudbtn__dot" aria-label="Ready" />}
+    </button>
+  );
+}
+
+function WheelTool() {
+  const now = useNow(true, 30_000);
+  const ready = useCasinoStore((s) => dailyWheelReady(s, Math.max(now, Date.now())));
+  return (
+    <Tool panel="wheel" label="Daily Wheel" title="Daily Lucky Wheel" dot={ready}>
+      <WheelIcon />
+    </Tool>
+  );
+}
+
+export const STAGE_TIP_QUICK = 25;
+
+/** Shown while I hold a stool, booth or show chair. */
+export function LoungeBar() {
+  const spotId = useCasinoStore((s) => s.myLoungeSpotId);
+  const drink = useCasinoStore((s) => s.myDrink);
+  const glass = useCasinoStore((s) => heldDrink(s.myDrink, s.equippedCosmetics) !== null);
+  const intermission = useCasinoStore((s) => s.stageShow?.phase === 'INTERMISSION');
+  const chips = useCasinoStore((s) => s.chips);
+  if (!spotId) return null;
+  const act = () => casinoStore.getState();
+  return (
+    <div className="loungebar" role="group" aria-label="Lounge seat">
+      <span className="loungebar__where">{spotLabel(spotId)}</span>
+      <button type="button" className="btn btn--small" onClick={standUpFromLounge}>
+        Stand Up
+      </button>
+      {drink ? (
+        <button type="button" className="btn btn--small" onClick={() => act().sipDrink()}>
+          Sip Drink ({drink.sipsLeft})
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="btn btn--small"
+          onClick={() => uiStore.getState().openPanel('bar')}
+        >
+          Order a drink
+        </button>
+      )}
+      <button
+        type="button"
+        className="btn btn--small"
+        disabled={!glass}
+        onClick={() => act().toastGlass()}
+      >
+        Toast
+      </button>
+      <button
+        type="button"
+        className="btn btn--small"
+        disabled={intermission}
+        onClick={() => act().applaudStage()}
+      >
+        Applaud
+      </button>
+      <button
+        type="button"
+        className="btn btn--small btn--strong"
+        disabled={intermission || chips < STAGE_TIP_QUICK}
+        onClick={() => act().tipStage(STAGE_TIP_QUICK)}
+      >
+        Tip Band ({STAGE_TIP_QUICK})
+      </button>
     </div>
   );
 }
@@ -211,10 +331,27 @@ function QuickSeat() {
 export function FloorBar() {
   const pendingSit = useCasinoStore((s) => s.pendingSit);
   const holding = useCasinoStore((s) => heldDrink(s.myDrink, s.equippedCosmetics) !== null);
+  const panel = useUiStore((s) => s.panel);
   const [open, setOpen] = useState<'directory' | 'emotes' | null>(null);
   const root = useRef<HTMLElement>(null);
   const close = () => setOpen(null);
   const toggle = (id: 'directory' | 'emotes') => setOpen((current) => (current === id ? null : id));
+
+  useEffect(() => {
+    if (panel) setOpen(null);
+  }, [panel]);
+
+  // The thumb pads sit just above the dock, whatever height it wraps to.
+  useEffect(() => {
+    const dock = root.current;
+    const app = dock?.closest<HTMLElement>('.app');
+    if (!dock || !app || typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(() =>
+      app.style.setProperty('--dock-h', `${dock.offsetHeight}px`)
+    );
+    observer.observe(dock);
+    return () => observer.disconnect();
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -233,23 +370,7 @@ export function FloorBar() {
   return (
     <footer className="dock" ref={root}>
       {open === 'directory' && <Directory onClose={close} />}
-      {open === 'emotes' && (
-        <div className="popover emotes" role="group" aria-label="Emotes">
-          {EMOTES.map(([code, label]) => (
-            <button
-              type="button"
-              key={code}
-              className="btn btn--small"
-              onClick={() => {
-                casinoStore.getState().sendEmote(code);
-                close();
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-      )}
+      {open === 'emotes' && <EmoteTray onSent={close} />}
       {pendingSit && (
         <p className="dock__status" role="status">
           {pendingSit.stage === 'walking'
@@ -257,6 +378,7 @@ export function FloorBar() {
             : 'Waiting for the house to seat you…'}
         </p>
       )}
+      <LoungeBar />
       <div className="dock__bar">
         <QuickSeat />
         <div className="dock__tools">
@@ -281,6 +403,19 @@ export function FloorBar() {
             <ListIcon />
             <span className="hudbtn__label">Tables</span>
           </button>
+          <Tool panel="cashier" label="Cashier" title="Cashier & Boutique">
+            <CashierIcon />
+          </Tool>
+          <WheelTool />
+          <Tool panel="show" label="Jazz Show" title="The Jazz Show playbill">
+            <MusicIcon />
+          </Tool>
+          <Tool panel="bar" label="Bar" title="The Velvet Bar">
+            <GlassIcon />
+          </Tool>
+          <Tool panel="rules" label="Rules" title="Rules & Guide">
+            <BookIcon />
+          </Tool>
           <button
             type="button"
             className="hudbtn"

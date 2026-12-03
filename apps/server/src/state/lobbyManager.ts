@@ -8,7 +8,16 @@ import {
 } from '@velvet-noir/db';
 import { DAILY_FREE_SPINS_COUNT, TEEN_PATTI_VARIANT_NAMES } from '@velvet-noir/game-engines';
 import type {
+  BarDrinkId,
   BarDrinkServedEvent,
+  BarRoundServedEvent,
+  DrinkSippedEvent,
+  HeldDrinkState,
+  LoungeOccupancyEvent,
+  OrderBarRoundPayload,
+  StageApplaudedEvent,
+  StageShowStateEvent,
+  StageTippedEvent,
   CosmeticsEquippedEvent,
   CreatePrivateLobbyPayload,
   EquipCosmeticPayload,
@@ -27,9 +36,11 @@ import type {
   Vector3Pose,
 } from '@velvet-noir/shared-events';
 import type { ProgressionService } from './progressionService';
+import { ShowManager, type StagePhaseDurations } from './showManager';
 import type { Broadcaster, Scheduler, TimerHandle } from './runtime';
 import {
   GLOBAL_WALLET_SCOPE,
+  InsufficientChipsError,
   type LobbyRecord,
   type PlayerProfile,
   type StateStore,
@@ -71,6 +82,8 @@ export interface LobbyManagerOptions {
   floorHeight: number;
   spawnX: number;
   spawnY: number;
+  /** Jazz Stage phase lengths (tests shorten them). */
+  stagePhaseMs?: Partial<StagePhaseDurations>;
 }
 
 export const DEFAULT_LOBBY_OPTIONS: LobbyManagerOptions = {
@@ -82,6 +95,29 @@ export const DEFAULT_LOBBY_OPTIONS: LobbyManagerOptions = {
   spawnX: 12,
   spawnY: 15,
 };
+
+/** Lounge / bar / show seating spots players can occupy on every floor. */
+export const LOUNGE_SPOT_IDS: readonly string[] = [
+  'bar-stool-0',
+  'bar-stool-1',
+  'bar-stool-2',
+  'bar-stool-3',
+  'bar-stool-4',
+  'lounge-booth-east',
+  'lounge-bistro-0',
+  'lounge-bistro-1',
+  'lounge-booth-stage',
+  'show-seat-0',
+  'show-seat-1',
+  'show-seat-2',
+  'show-seat-3',
+  'show-seat-4',
+  'show-seat-5',
+];
+
+/** A floor round (no tableId / recipients) serves guests within this many grid cells of the buyer. */
+export const BAR_ROUND_RADIUS = 3;
+export const BAR_ROUND_MAX_GUESTS = 12;
 
 export const PRIVATE_LOBBY_LIMITS = {
   minStartingStack: 500,
@@ -100,6 +136,15 @@ interface LobbyRuntime {
   idleTimer: TimerHandle | null;
   shardIndex: number;
   roomTier: RoomTierId;
+  /** spotId -> occupant */
+  lounge: Map<string, { playerId: string; displayName: string; since: number }>;
+}
+
+export interface LobbyContext {
+  roomCode: string;
+  walletScope: string;
+  roomTier: RoomTierId;
+  lobbyType: LobbyType;
 }
 
 export interface JoinResult {
@@ -164,15 +209,37 @@ export interface LobbyManagerDeps {
   tokenFor?: (playerId: string) => string | undefined;
   /** Defaults to the TableManager's progression service. */
   progression?: ProgressionService;
+  /** Floor roster changed outside a request (e.g. a drink expired): refresh lobby_state. */
+  onFloorChanged?: (roomCode: string) => void;
 }
 
 export class LobbyManager {
   private readonly lobbies = new Map<string, LobbyRuntime>();
   private readonly playerRoom = new Map<string, string>();
+  /** Drink each player is holding (sips left, auto-finishes at `expiresAt`). */
+  private readonly heldDrinks = new Map<string, HeldDrinkState & { timer: TimerHandle | null }>();
   public readonly options: LobbyManagerOptions;
+  public readonly show: ShowManager;
 
   constructor(private readonly deps: LobbyManagerDeps) {
     this.options = { ...DEFAULT_LOBBY_OPTIONS, ...(deps.options ?? {}) };
+    this.show = new ShowManager({
+      scheduler: deps.scheduler,
+      broadcaster: deps.broadcaster,
+      ...(this.options.stagePhaseMs ? { phaseDurations: this.options.stagePhaseMs } : {}),
+    });
+  }
+
+  /** Wallet scope / tier / lobby type for a room (undefined if unknown). */
+  contextOf(roomCode: string): LobbyContext | undefined {
+    const rt = this.lobbies.get(roomCode);
+    if (!rt) return undefined;
+    return {
+      roomCode,
+      walletScope: LobbyManager.walletScopeFor(rt.record),
+      roomTier: rt.roomTier,
+      lobbyType: rt.record.lobbyType,
+    };
   }
 
   get progression(): ProgressionService | undefined {
@@ -215,12 +282,16 @@ export class LobbyManager {
   private decorateFloorPlayer(roomCode: string, p: FloorPlayer): FloorPlayer {
     const seat = this.deps.tableManager.seatsOf(p.playerId).find((s) => s.roomCode === roomCode);
     const equippedCosmetics = this.progression?.equippedOf(p.playerId);
-    const { equippedCosmetics: _stale, ...rest } = p;
+    const { equippedCosmetics: _stale, loungeSpotId: _spot, heldDrinkId: _held, ...rest } = p;
+    const spot = this.loungeSpotOf(roomCode, p.playerId);
+    const held = this.heldDrinkOf(p.playerId);
     return {
       ...rest,
       ...(equippedCosmetics ? { equippedCosmetics } : {}),
       seatedTableId: seat?.tableId ?? null,
       seatIndex: seat?.seatIndex ?? null,
+      loungeSpotId: spot ?? null,
+      heldDrinkId: held?.drinkId ?? null,
     };
   }
 
@@ -257,6 +328,7 @@ export class LobbyManager {
       idleTimer: null,
       shardIndex,
       roomTier: record.roomTier ?? DEFAULT_ROOM_TIER,
+      lounge: new Map(),
     };
     this.lobbies.set(record.roomCode, rt);
     this.deps.tableManager.createTablesForLobby(record, LobbyManager.walletScopeFor(record));
@@ -456,14 +528,18 @@ export class LobbyManager {
           createdAtMs: now,
           lastSeenAtMs: now,
         };
-    await this.deps.store.savePlayer(profile);
-    return profile;
+    // Durable VIP pass / daily wheel / streak / XP boost survive restarts and Redis flushes.
+    const merged = this.progression ? await this.progression.mergePersistedAccountState(profile) : profile;
+    await this.deps.store.savePlayer(merged);
+    return merged;
   }
 
   async leaveLobby(playerId: string, roomCode: string): Promise<boolean> {
     const rt = this.lobbies.get(roomCode);
     if (!rt || !rt.players.has(playerId)) return false;
     await this.deps.tableManager.leaveRoom(playerId, roomCode);
+    this.vacateLounge(rt, playerId);
+    this.finishDrink(playerId);
     rt.players.delete(playerId);
     rt.disconnected.delete(playerId);
     if (this.playerRoom.get(playerId) === roomCode) this.playerRoom.delete(playerId);
@@ -537,14 +613,262 @@ export class LobbyManager {
       displayName: me.displayName,
       walletScope: LobbyManager.walletScopeFor(rt.record),
       roomTier: rt.roomTier,
+      lobbyType: rt.record.lobbyType,
       drinkId: payload.drinkId,
     });
     if (r.ok) {
       // The drink now sits in the player's hand / on their felt rail.
-      this.deps.tableManager.setActiveDrink(playerId, r.value.drinkId);
+      this.serveDrink(playerId, r.value.drinkId);
       this.deps.broadcaster.toLobby(payload.roomCode, 'bar_drink_served', r.value);
     }
     return r;
+  }
+
+  // ---------- bar ritual: held drinks, sips, rounds ----------
+
+  /** The drink a player is currently holding (undefined once finished / expired). */
+  heldDrinkOf(playerId: string): HeldDrinkState | undefined {
+    const held = this.heldDrinks.get(playerId);
+    if (!held || held.expiresAt <= this.deps.scheduler.now() || held.sipsLeft <= 0) return undefined;
+    return { drinkId: held.drinkId, sipsLeft: held.sipsLeft, expiresAt: held.expiresAt };
+  }
+
+  private serveDrink(playerId: string, drinkId: BarDrinkId): void {
+    const drink = BAR_DRINK_MENU[drinkId];
+    const prev = this.heldDrinks.get(playerId);
+    if (prev) this.deps.scheduler.clearTimeout(prev.timer);
+    const expiresAt = this.deps.scheduler.now() + drink.durationMs;
+    const entry: HeldDrinkState & { timer: TimerHandle | null } = { drinkId, sipsLeft: drink.sips, expiresAt, timer: null };
+    entry.timer = this.deps.scheduler.setTimeout(() => {
+      if (this.heldDrinks.get(playerId) !== entry) return;
+      entry.timer = null;
+      this.finishDrink(playerId);
+      const room = this.playerRoom.get(playerId);
+      if (room) this.deps.onFloorChanged?.(room);
+    }, drink.durationMs);
+    this.heldDrinks.set(playerId, entry);
+    this.deps.tableManager.setActiveDrink(playerId, drinkId);
+  }
+
+  private finishDrink(playerId: string): void {
+    const held = this.heldDrinks.get(playerId);
+    if (!held) return;
+    this.deps.scheduler.clearTimeout(held.timer);
+    this.heldDrinks.delete(playerId);
+    this.deps.tableManager.setActiveDrink(playerId, null);
+  }
+
+  /** `sip_drink`: one sip of the held drink; the last sip finishes it. */
+  sipDrink(playerId: string, roomCode: string): TableResult<DrinkSippedEvent> {
+    const me = this.lobbies.get(roomCode)?.players.get(playerId);
+    if (!me) return reject('ROOM_NOT_FOUND', 'Not on this lobby floor');
+    const held = this.heldDrinkOf(playerId);
+    const entry = this.heldDrinks.get(playerId);
+    if (!held || !entry) {
+      if (entry) this.finishDrink(playerId);
+      return reject('INVALID_STATE', 'Your glass is empty: order something at the Velvet Bar');
+    }
+    entry.sipsLeft -= 1;
+    const finished = entry.sipsLeft <= 0;
+    if (finished) this.finishDrink(playerId);
+    const event: DrinkSippedEvent = {
+      playerId,
+      displayName: me.displayName,
+      drinkId: held.drinkId,
+      sipsLeft: Math.max(0, entry.sipsLeft),
+      finished,
+      ts: this.deps.scheduler.now(),
+    };
+    this.deps.broadcaster.toLobby(roomCode, 'drink_sipped', event);
+    return { ok: true, value: event };
+  }
+
+  /**
+   * `order_bar_round`: the buyer is debited ONCE for every guest served (explicit
+   * recipients, everyone at `tableId`, or everyone near the buyer on the floor) and
+   * every guest — buyer included — gets the drink in hand.
+   */
+  async orderBarRound(playerId: string, payload: OrderBarRoundPayload): Promise<TableResult<BarRoundServedEvent>> {
+    const rt = this.lobbies.get(payload.roomCode);
+    const me = rt?.players.get(playerId);
+    if (!rt || !me) return reject('ROOM_NOT_FOUND', 'Not on this lobby floor');
+    const progression = this.progression;
+    if (!progression) return reject('INVALID_STATE', 'The Velvet Bar is closed (progression disabled)');
+    let guests: string[];
+    if (payload.recipientPlayerIds && payload.recipientPlayerIds.length > 0) {
+      const unknown = payload.recipientPlayerIds.filter((id) => !rt.players.has(id));
+      if (unknown.length > 0) return reject('INVALID_INPUT', `Not on this floor: ${unknown.join(', ')}`);
+      guests = payload.recipientPlayerIds;
+    } else if (payload.tableId) {
+      if (this.deps.tableManager.roomOfTable(payload.tableId) !== payload.roomCode) {
+        return reject('TABLE_NOT_FOUND', `Table ${payload.tableId} not found in this lobby`);
+      }
+      guests = (this.deps.tableManager.tableAudience(payload.tableId) ?? []).filter((id) => rt.players.has(id));
+    } else {
+      guests = [...rt.players.values()]
+        .filter((p) => Math.max(Math.abs(p.gridX - me.gridX), Math.abs(p.gridY - me.gridY)) <= BAR_ROUND_RADIUS)
+        .sort(
+          (a, b) =>
+            Math.max(Math.abs(a.gridX - me.gridX), Math.abs(a.gridY - me.gridY)) -
+            Math.max(Math.abs(b.gridX - me.gridX), Math.abs(b.gridY - me.gridY))
+        )
+        .map((p) => p.playerId);
+    }
+    const recipients = [playerId, ...guests.filter((id) => id !== playerId)].slice(0, BAR_ROUND_MAX_GUESTS);
+    const r = await progression.orderDrink({
+      playerId,
+      displayName: me.displayName,
+      walletScope: LobbyManager.walletScopeFor(rt.record),
+      roomTier: rt.roomTier,
+      lobbyType: rt.record.lobbyType,
+      drinkId: payload.drinkId,
+      servings: recipients.length,
+    });
+    if (!r.ok) return r;
+    // Guests may have left while the order was poured.
+    const served = recipients.filter((id) => rt.players.has(id));
+    for (const id of served) this.serveDrink(id, payload.drinkId);
+    const event: BarRoundServedEvent = {
+      buyerPlayerId: playerId,
+      buyerDisplayName: me.displayName,
+      drinkId: payload.drinkId,
+      drinkName: r.value.drinkName,
+      recipientPlayerIds: served,
+      totalCost: r.value.cost,
+      newBalance: r.value.newBalance,
+      toastLine: BAR_DRINK_MENU[payload.drinkId].toastLine,
+      ...(payload.tableId ? { tableId: payload.tableId } : {}),
+      ts: this.deps.scheduler.now(),
+    };
+    this.deps.broadcaster.toLobby(payload.roomCode, 'bar_round_served', event);
+    return { ok: true, value: event };
+  }
+
+  // ---------- lounge seating ----------
+
+  private loungeSpotOf(roomCode: string, playerId: string): string | undefined {
+    const rt = this.lobbies.get(roomCode);
+    if (!rt) return undefined;
+    for (const [spotId, o] of rt.lounge) if (o.playerId === playerId) return spotId;
+    return undefined;
+  }
+
+  loungeOccupancy(roomCode: string): LoungeOccupancyEvent {
+    const rt = this.lobbies.get(roomCode);
+    return {
+      roomCode,
+      spots: LOUNGE_SPOT_IDS.map((spotId) => {
+        const o = rt?.lounge.get(spotId);
+        return o ? { spotId, playerId: o.playerId, displayName: o.displayName, since: o.since } : { spotId, playerId: null };
+      }),
+    };
+  }
+
+  private broadcastLounge(roomCode: string): void {
+    this.deps.broadcaster.toLobby(roomCode, 'lounge_occupancy', this.loungeOccupancy(roomCode));
+  }
+
+  /** Frees the player's lounge spot in `rt` (no broadcast). Returns true if they held one. */
+  private vacateLounge(rt: LobbyRuntime, playerId: string): boolean {
+    for (const [spotId, o] of rt.lounge) {
+      if (o.playerId === playerId) {
+        rt.lounge.delete(spotId);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  sitLounge(playerId: string, roomCode: string, spotId: string): TableResult<LoungeOccupancyEvent> {
+    const rt = this.lobbies.get(roomCode);
+    const me = rt?.players.get(playerId);
+    if (!rt || !me) return reject('ROOM_NOT_FOUND', 'Not on this lobby floor');
+    if (!LOUNGE_SPOT_IDS.includes(spotId)) return reject('INVALID_INPUT', `Unknown lounge spot ${spotId}`);
+    const occupant = rt.lounge.get(spotId);
+    if (occupant && occupant.playerId !== playerId) return reject('SEAT_OCCUPIED', 'Someone is already sitting there');
+    if (occupant?.playerId === playerId) return { ok: true, value: this.loungeOccupancy(roomCode) };
+    if (this.deps.tableManager.seatsOf(playerId).some((s) => s.roomCode === roomCode)) {
+      return reject('ALREADY_SEATED', 'Leave your table seat before taking a lounge seat');
+    }
+    this.vacateLounge(rt, playerId);
+    rt.lounge.set(spotId, { playerId, displayName: me.displayName, since: this.deps.scheduler.now() });
+    this.broadcastLounge(roomCode);
+    return { ok: true, value: this.loungeOccupancy(roomCode) };
+  }
+
+  leaveLounge(playerId: string, roomCode: string): TableResult<LoungeOccupancyEvent> {
+    const rt = this.lobbies.get(roomCode);
+    if (!rt || !rt.players.has(playerId)) return reject('ROOM_NOT_FOUND', 'Not on this lobby floor');
+    if (!this.vacateLounge(rt, playerId)) return reject('INVALID_STATE', 'You are not sitting in the lounge');
+    this.broadcastLounge(roomCode);
+    return { ok: true, value: this.loungeOccupancy(roomCode) };
+  }
+
+  /** Clears the player's lounge spot wherever they are (sat at a table, disconnected, left). */
+  clearLounge(playerId: string): string | undefined {
+    const roomCode = this.playerRoom.get(playerId);
+    const rt = roomCode ? this.lobbies.get(roomCode) : undefined;
+    if (!rt || !roomCode || !this.vacateLounge(rt, playerId)) return undefined;
+    this.broadcastLounge(roomCode);
+    return roomCode;
+  }
+
+  // ---------- live Jazz Stage ----------
+
+  stageState(roomCode: string): StageShowStateEvent | undefined {
+    return this.lobbies.has(roomCode) ? this.show.state(roomCode) : undefined;
+  }
+
+  stageApplaud(playerId: string, roomCode: string): TableResult<StageApplaudedEvent> {
+    const me = this.lobbies.get(roomCode)?.players.get(playerId);
+    if (!me) return reject('ROOM_NOT_FOUND', 'Not on this lobby floor');
+    const state = this.show.applaud(roomCode);
+    const event: StageApplaudedEvent = {
+      playerId,
+      displayName: me.displayName,
+      applauseCount: state.applauseCount,
+      ts: this.deps.scheduler.now(),
+    };
+    this.deps.broadcaster.toLobby(roomCode, 'stage_applauded', event);
+    this.deps.broadcaster.toLobby(roomCode, 'stage_show_state', state);
+    return { ok: true, value: event };
+  }
+
+  /** Tips the act: debits the lobby wallet, updates the tally / top tipper, awards fan XP. */
+  async stageTip(playerId: string, roomCode: string, amount: number): Promise<TableResult<StageTippedEvent>> {
+    const rt = this.lobbies.get(roomCode);
+    const me = rt?.players.get(playerId);
+    if (!rt || !me) return reject('ROOM_NOT_FOUND', 'Not on this lobby floor');
+    if (!Number.isSafeInteger(amount) || amount < 1) return reject('INVALID_INPUT', 'Tip must be a positive integer');
+    if (this.show.isIntermission(roomCode)) return reject('INVALID_STATE', 'The band is on a break; the tip jar opens with the next act');
+    const scope = LobbyManager.walletScopeFor(rt.record);
+    const debit = await this.deps.tableManager.runWallet(scope, playerId, async (): Promise<TableResult<number>> => {
+      try {
+        return { ok: true, value: await this.deps.store.adjustBalance(scope, playerId, -amount) };
+      } catch (err) {
+        if (err instanceof InsufficientChipsError) {
+          return reject('INSUFFICIENT_CHIPS', `Wallet balance ${err.balance} is below the ${amount} chip tip`);
+        }
+        throw err;
+      }
+    });
+    if (!debit.ok) return debit;
+    const state = this.show.tip(roomCode, me.displayName, amount);
+    const event: StageTippedEvent = {
+      playerId,
+      displayName: me.displayName,
+      amount,
+      totalTips: state.totalTips,
+      topTipperName: state.topTipperName,
+      newBalance: debit.value,
+      ts: this.deps.scheduler.now(),
+    };
+    this.deps.broadcaster.toLobby(roomCode, 'stage_tipped', event);
+    this.deps.broadcaster.toLobby(roomCode, 'stage_show_state', state);
+    if (this.progression) {
+      await this.progression.onStageTip(playerId, { roomTier: rt.roomTier, lobbyType: rt.record.lobbyType, amount });
+    }
+    return { ok: true, value: event };
   }
 
   /** Raises a glass to the room (or a table): `glass_toasted` with the drink in hand, if any. */
@@ -590,6 +914,7 @@ export class LobbyManager {
   handleDisconnect(playerId: string): string | undefined {
     const roomCode = this.playerRoom.get(playerId);
     if (roomCode) this.lobbies.get(roomCode)?.disconnected.add(playerId);
+    this.clearLounge(playerId);
     return roomCode;
   }
 
@@ -606,6 +931,8 @@ export class LobbyManager {
     if (!rt || !rt.disconnected.has(playerId)) return undefined;
     // Keep the floor entry while the server is still playing out a held seat.
     if (this.deps.tableManager.seatsOf(playerId).some((s) => s.roomCode === roomCode)) return undefined;
+    if (this.vacateLounge(rt, playerId)) this.broadcastLounge(roomCode);
+    this.finishDrink(playerId);
     rt.players.delete(playerId);
     rt.disconnected.delete(playerId);
     this.playerRoom.delete(playerId);
@@ -624,6 +951,8 @@ export class LobbyManager {
     for (const id of [...rt.disconnected]) {
       if (this.deps.tableManager.hasPendingDisconnect(id)) continue;
       if (this.deps.tableManager.seatsOf(id).some((s) => s.roomCode === roomCode)) continue;
+      if (this.vacateLounge(rt, id)) this.broadcastLounge(roomCode);
+      this.finishDrink(id);
       rt.players.delete(id);
       rt.disconnected.delete(id);
       if (this.playerRoom.get(id) === roomCode) this.playerRoom.delete(id);
@@ -652,6 +981,7 @@ export class LobbyManager {
     if (!rt) return;
     this.disarmIdleTimer(rt);
     this.lobbies.delete(roomCode);
+    this.show.removeRoom(roomCode);
     for (const id of rt.players.keys()) if (this.playerRoom.get(id) === roomCode) this.playerRoom.delete(id);
     await this.deps.tableManager.removeTablesForRoom(roomCode);
     await this.deps.store.deleteLobby(roomCode);
@@ -700,9 +1030,19 @@ export class LobbyManager {
             unlockedCosmetics: progress.unlockedCosmetics,
             equippedCosmetics: progress.equippedCosmetics,
             missions: progress.missions,
+            // The player's true public wallet, even while playing a private room's stack.
+            walletChips: progress.bankroll,
+            yourCash: progress.cashBalance,
+            ...(progress.accountHandle ? { accountHandle: progress.accountHandle } : {}),
           }
         : {}),
       freeSpinsRemaining: freeSpins,
+      ...(profile?.vipPassTier ? { vipPassTier: profile.vipPassTier } : {}),
+      ...(profile?.dailyStreak !== undefined ? { dailyStreak: profile.dailyStreak } : {}),
+      ...(profile?.lastWheelSpinAt !== undefined ? { lastWheelSpinAt: profile.lastWheelSpinAt } : {}),
+      ...(profile?.xpBoost && profile.xpBoost.expiresAt > this.deps.scheduler.now()
+        ? { xpBoostUntil: profile.xpBoost.expiresAt, xpBoostMultiplier: profile.xpBoost.multiplier }
+        : {}),
     };
   }
 
@@ -756,5 +1096,8 @@ export class LobbyManager {
 
   dispose(): void {
     for (const rt of this.lobbies.values()) this.disarmIdleTimer(rt);
+    for (const held of this.heldDrinks.values()) this.deps.scheduler.clearTimeout(held.timer);
+    this.heldDrinks.clear();
+    this.show.dispose();
   }
 }

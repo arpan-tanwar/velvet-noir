@@ -94,6 +94,9 @@ export interface TeenPattiTableState {
   turnExpiresAtMs: number;
   serverSeedHex: string;
   serverSeedHash: string;
+  /** Pre-committed seed/hash published before client seeds arrive for the next deal. */
+  nextServerSeedHex?: string;
+  nextServerSeedHash?: string;
   concatenatedClientSeeds: string;
   shuffledDeck: ProtoCard[];
   hukamWildCard: ProtoCard | null;
@@ -170,6 +173,7 @@ export function createInitialTeenPattiTable(
   for (let i = 0; i < config.maxSeats; i++) {
     seats.push(createEmptySeat(i));
   }
+  const initialNext = generateServerSeed();
 
   return {
     config,
@@ -183,7 +187,9 @@ export function createInitialTeenPattiTable(
     turnStartedAtMs: 0,
     turnExpiresAtMs: 0,
     serverSeedHex: '',
-    serverSeedHash: '',
+    serverSeedHash: initialNext.serverSeedHash,
+    nextServerSeedHex: initialNext.serverSeedHex,
+    nextServerSeedHash: initialNext.serverSeedHash,
     concatenatedClientSeeds: '',
     shuffledDeck: [],
     hukamWildCard: null,
@@ -471,10 +477,16 @@ export function startBootCollection(
   next.lastSettlement = null;
   next.lastSeedReveal = null;
 
-  // Generate 256-bit server_seed + SHA-256 commitment
-  const { serverSeedHex, serverSeedHash } = generateServerSeed();
-  next.serverSeedHex = serverSeedHex;
-  next.serverSeedHash = serverSeedHash;
+  // Consume pre-committed server_seed + roll fresh commitment for the hand after next.
+  const committed =
+    current.nextServerSeedHex && current.nextServerSeedHash
+      ? { serverSeedHex: current.nextServerSeedHex, serverSeedHash: current.nextServerSeedHash }
+      : generateServerSeed();
+  next.serverSeedHex = committed.serverSeedHex;
+  next.serverSeedHash = committed.serverSeedHash;
+  const upcoming = generateServerSeed();
+  next.nextServerSeedHex = upcoming.serverSeedHex;
+  next.nextServerSeedHash = upcoming.serverSeedHash;
 
   // Rotate dealer button clockwise among eligible seats
   const prevDealer = next.dealerSeatIndex;

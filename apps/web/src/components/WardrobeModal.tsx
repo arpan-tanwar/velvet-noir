@@ -1,7 +1,10 @@
 'use client';
 
 import { COSMETICS, cosmeticInfo, isEquipped, SLOT_LABEL } from '../lib/cosmetics';
+import { uiStore } from '../store/uiStore';
 import { casinoStore, useCasinoStore } from '../store/useCasinoStore';
+import { CosmeticArt } from './CosmeticArt';
+import { formatChips } from './format';
 import { HousePanel } from './Modal';
 
 const pretty = (id: string) => id.replace(/[-_]/g, ' ');
@@ -20,6 +23,7 @@ export function WardrobeList() {
         const worn = isEquipped(equipped, item.id);
         return (
           <li key={item.id} className={owned ? 'wardrobe__item' : 'wardrobe__item wardrobe__item--locked'}>
+            <CosmeticArt id={item.id} slot={item.slot} />
             <div>
               <strong>{item.name}</strong>
               <span>
@@ -38,7 +42,7 @@ export function WardrobeList() {
                 {worn ? 'Unequip' : 'Equip'}
               </button>
             ) : (
-              <em>Locked</em>
+              <em>{item.price > 0 ? `Locked · ${formatChips(item.price)}` : 'Locked'}</em>
             )}
           </li>
         );
@@ -58,8 +62,16 @@ export function WardrobeModal() {
   return (
     <HousePanel title="Dressing Room" eyebrow="Wardrobe" side>
       <p className="tablehud__proof">
-        Pieces are earned from house missions. What you wear shows on your hands and to the room.
+        Pieces are earned from house missions or bought with chips. What you wear shows on your hands
+        and to the room.
       </p>
+      <button
+        type="button"
+        className="btn btn--small btn--primary"
+        onClick={() => uiStore.getState().openPanel('cashier')}
+      >
+        Visit the Velvet Boutique
+      </button>
       <WardrobeList />
     </HousePanel>
   );

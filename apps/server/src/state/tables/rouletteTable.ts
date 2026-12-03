@@ -9,6 +9,7 @@ import {
   startNewRouletteRound,
   type RouletteTableState,
 } from '@velvet-noir/game-engines';
+import type { RouletteBetType } from '@velvet-noir/shared-protocol';
 import type {
   RouletteBetPayload,
   RouletteResultEvent,
@@ -30,6 +31,22 @@ export const ROULETTE_LIMITS = { minBet: 10, maxBet: 2_000, maxPlayers: 8, maxBe
 export const ROULETTE_HISTORY_LENGTH = 12;
 /** Live floors give players at least this long to lay chips after the first bet. */
 export const ROULETTE_MIN_BETTING_WINDOW_MS = 15_000;
+/**
+ * How long the winning number stays up before the next round opens. Matches the
+ * client's ball-drop animation (~5.6s) so a new round never opens mid-spin.
+ */
+export const ROULETTE_SETTLE_DELAY_MS = 5_600;
+/**
+ * When a player calls `roulette_spin` while other humans are at the wheel, the wheel
+ * spins after this shared "last bets" countdown instead of cutting them off.
+ */
+export const ROULETTE_CALL_COUNTDOWN_MS = 10_000;
+
+type BetLayout = { betType: RouletteBetType; numbers: number[]; amount: number };
+
+export type RouletteSpinOutcome =
+  | { roundId: string; scheduled: false; result: RouletteResultEvent }
+  | { roundId: string; scheduled: true; spinsAtMs: number };
 
 export interface RouletteTableOptions {
   minBet: number;
@@ -40,6 +57,8 @@ export interface RouletteTableOptions {
   bettingWindowMs: number | null;
   /** How long the winning number stays on the felt before the next round opens. */
   settlementDelayMs: number;
+  /** Shared countdown when one player calls the spin while other humans are at the wheel. */
+  callCountdownMs?: number;
 }
 
 export interface RouletteTableDeps {
@@ -70,6 +89,8 @@ export class RouletteTableController {
   private bettingDeadlineMs = 0;
   private settleTimer: TimerHandle | null = null;
   private disposed = false;
+  /** Each player's layout from the last resolved round (for `roulette_rebet`). */
+  private readonly lastRoundBets = new Map<string, BetLayout[]>();
 
   constructor(
     public readonly descriptor: TableDescriptor,
@@ -151,32 +172,61 @@ export class RouletteTableController {
   ): Promise<TableResult<{ newBalance: number; roundId: string }>> {
     const betType = rouletteBetTypeFromName(payload.betType);
     if (betType === null) return reject('INVALID_INPUT', `Unknown roulette bet ${String(payload.betType)}`);
+    return this.placeLayout(
+      playerId,
+      displayName,
+      [{ betType, numbers: payload.numbers, amount: payload.amount }],
+      payload.clientSeed ?? ''
+    );
+  }
+
+  /**
+   * Lays one or more chips atomically: the whole layout is validated (dry run), the
+   * total is debited from the wallet once, and the bets land together or not at all.
+   */
+  private async placeLayout(
+    playerId: string,
+    displayName: string,
+    layout: readonly BetLayout[],
+    clientSeed: string
+  ): Promise<TableResult<{ newBalance: number; roundId: string }>> {
     if (this.state.phase !== 'BETTING') {
       return reject('INVALID_STATE', 'No more bets: the wheel is spinning');
     }
+    if (layout.length === 0) return reject('INVALID_INPUT', 'No bets to place');
     const mine = this.state.bets.filter((b) => b.playerId === playerId).length;
-    if (mine >= this.options.maxBetsPerPlayer) {
+    if (mine + layout.length > this.options.maxBetsPerPlayer) {
       return reject('INVALID_ACTION', `At most ${this.options.maxBetsPerPlayer} bets per spin`);
     }
+    const apply = (state: RouletteTableState) => {
+      let cur = state;
+      for (const b of layout) {
+        const r = placeRouletteBet(cur, playerId, b.betType, b.numbers, b.amount, clientSeed, this.now());
+        if (!r.ok) return r;
+        cur = r.state;
+      }
+      return { ok: true as const, state: cur };
+    };
     // Dry run first so an illegal layout never touches the wallet.
-    const dry = placeRouletteBet(this.state, playerId, betType, payload.numbers, payload.amount, payload.clientSeed ?? '', this.now());
+    const dry = apply(this.state);
     if (!dry.ok) return reject(mapRejection(dry.code), dry.message);
+    const total = layout.reduce((sum, b) => sum + b.amount, 0);
 
     const scope = this.descriptor.walletScope;
     const result = await this.deps.runWallet(playerId, async (): Promise<TableResult<{ newBalance: number; roundId: string }>> => {
       let newBalance: number;
       try {
-        newBalance = await this.deps.store.adjustBalance(scope, playerId, -payload.amount);
+        newBalance = await this.deps.store.adjustBalance(scope, playerId, -total);
       } catch (err) {
         if (err instanceof InsufficientChipsError) {
-          return reject('INSUFFICIENT_CHIPS', `Wallet balance ${err.balance} is below the ${payload.amount} chip bet`);
+          return reject('INSUFFICIENT_CHIPS', `Wallet balance ${err.balance} is below the ${total} chip bet`);
         }
         throw err;
       }
       // Re-apply on the live state: the wheel may have spun while the wallet was busy.
-      const r = placeRouletteBet(this.state, playerId, betType, payload.numbers, payload.amount, payload.clientSeed ?? '', this.now());
+      const r = apply(this.state);
       if (!r.ok || this.disposed) {
-        newBalance = await this.deps.store.adjustBalance(scope, playerId, payload.amount);
+        newBalance = await this.deps.store.adjustBalance(scope, playerId, total);
         return r.ok ? reject('TABLE_NOT_FOUND', 'The roulette table closed') : reject(mapRejection(r.code), r.message);
       }
       this.state = r.state;
@@ -193,7 +243,7 @@ export class RouletteTableController {
       playerId,
       isBot: false,
       action: 'BET',
-      amount: payload.amount,
+      amount: total,
       potAfter: this.totalStaked(),
       ts: this.now(),
     };
@@ -204,8 +254,107 @@ export class RouletteTableController {
     return result;
   }
 
-  private armBettingTimer(): void {
-    const window = this.options.bettingWindowMs;
+  /** `roulette_rebet`: lays the player's previous round's layout again (one debit). */
+  async rebet(playerId: string, displayName: string, clientSeed = ''): Promise<TableResult<{ newBalance: number; roundId: string }>> {
+    const last = this.lastRoundBets.get(playerId);
+    if (!last || last.length === 0) return reject('INVALID_STATE', 'No previous bets to repeat');
+    return this.placeLayout(playerId, displayName, last, clientSeed);
+  }
+
+  /** `roulette_clear_bets`: takes every chip the player has on the felt back to the wallet. */
+  clearBets(playerId: string): Promise<TableResult<{ newBalance: number; refunded: number; roundId: string }>> {
+    return this.removeBets(playerId, 'all');
+  }
+
+  /** `roulette_undo_bet`: takes back the player's most recent chip. */
+  undoBet(playerId: string): Promise<TableResult<{ newBalance: number; refunded: number; roundId: string }>> {
+    return this.removeBets(playerId, 'last');
+  }
+
+  private async removeBets(
+    playerId: string,
+    which: 'all' | 'last'
+  ): Promise<TableResult<{ newBalance: number; refunded: number; roundId: string }>> {
+    const scope = this.descriptor.walletScope;
+    const r = await this.deps.runWallet(
+      playerId,
+      async (): Promise<TableResult<{ newBalance: number; refunded: number; roundId: string }>> => {
+        // Checked inside the wallet lock so a concurrent spin can never resolve refunded chips.
+        if (this.state.phase !== 'BETTING' || this.disposed) {
+          return reject('INVALID_STATE', 'No more bets: the wheel is spinning');
+        }
+        const bets = this.state.bets;
+        let lastIdx = -1;
+        for (let i = bets.length - 1; i >= 0; i--) {
+          if (bets[i].playerId === playerId) {
+            lastIdx = i;
+            break;
+          }
+        }
+        if (lastIdx < 0) return reject('INVALID_STATE', 'You have no chips on the felt');
+        const keep = bets.filter((b, i) => b.playerId !== playerId || (which === 'last' && i !== lastIdx));
+        const refunded = bets.reduce((sum, b) => sum + (keep.includes(b) ? 0 : b.amount), 0);
+        const stillBetting = keep.some((b) => b.playerId === playerId);
+        this.state = {
+          ...this.state,
+          bets: keep,
+          clientSeeds: stillBetting ? this.state.clientSeeds : this.state.clientSeeds.filter((s) => s.playerId !== playerId),
+          updatedAtMs: this.now(),
+        };
+        const newBalance = await this.deps.store.adjustBalance(scope, playerId, refunded);
+        return { ok: true, value: { newBalance, refunded, roundId: this.state.roundId }, handId: this.state.roundId };
+      }
+    );
+    if (!r.ok) return r;
+    this.deps.onWalletChanged?.(playerId);
+    // An empty felt cancels the pending auto-spin; the next first chip re-arms it.
+    if (this.state.bets.length === 0) this.clearBettingTimer();
+    this.broadcastSnapshots();
+    this.sendSnapshotTo(playerId);
+    return r;
+  }
+
+  /**
+   * A player called the spin. Alone at the wheel it spins right away; with other humans
+   * present (bettors or rail viewers) it starts a shared "last bets" countdown instead,
+   * so one player can never cut the others off mid-layout.
+   */
+  async requestSpin(playerId: string, payload: RouletteSpinPayload): Promise<TableResult<RouletteSpinOutcome>> {
+    if (this.state.phase !== 'BETTING') return reject('INVALID_STATE', 'The wheel is already spinning');
+    if (this.state.bets.length === 0) return reject('INVALID_STATE', 'No bets on the felt yet');
+    if (!this.state.bets.some((b) => b.playerId === playerId)) {
+      return reject('INVALID_ACTION', 'Place a bet before calling the spin');
+    }
+    if (payload.clientSeed) this.setClientSeed(playerId, payload.clientSeed);
+    const others = this.audience().filter((id) => id !== playerId);
+    if (others.length === 0) {
+      const r = await this.spin(playerId, { tableId: this.tableId });
+      return r.ok ? { ok: true, value: { roundId: r.value.roundId, scheduled: false, result: r.value }, handId: r.value.roundId } : r;
+    }
+    const countdown = this.options.callCountdownMs ?? ROULETTE_CALL_COUNTDOWN_MS;
+    const spinsAtMs = this.now() + countdown;
+    if (this.bettingTimer === null || this.bettingDeadlineMs > spinsAtMs) {
+      this.clearBettingTimer();
+      this.armBettingTimer(countdown);
+      this.broadcastSnapshots();
+    }
+    return {
+      ok: true,
+      value: { roundId: this.state.roundId, scheduled: true, spinsAtMs: this.bettingDeadlineMs },
+      handId: this.state.roundId,
+    };
+  }
+
+  private setClientSeed(playerId: string, clientSeed: string): void {
+    const next = structuredClone(this.state);
+    const entry = next.clientSeeds.find((s) => s.playerId === playerId);
+    if (!entry) return;
+    entry.clientSeed = sanitizeClientSeed(clientSeed, `rl-${playerId}`);
+    this.state = next;
+  }
+
+  private armBettingTimer(windowOverrideMs?: number): void {
+    const window = windowOverrideMs ?? this.options.bettingWindowMs;
     if (window === null || this.bettingTimer !== null || this.disposed) return;
     this.bettingDeadlineMs = this.now() + window;
     this.bettingTimer = this.deps.scheduler.setTimeout(() => {
@@ -233,19 +382,22 @@ export class RouletteTableController {
     if (playerId !== null && !this.state.bets.some((b) => b.playerId === playerId)) {
       return reject('INVALID_ACTION', 'Place a bet before calling the spin');
     }
-    let current = this.state;
-    if (playerId !== null && payload.clientSeed) {
-      current = structuredClone(current);
-      const entry = current.clientSeeds.find((s) => s.playerId === playerId);
-      if (entry) entry.clientSeed = sanitizeClientSeed(payload.clientSeed, `rl-${playerId}`);
-    }
-    const r = spinRouletteWheel(current, this.now());
+    if (playerId !== null && payload.clientSeed) this.setClientSeed(playerId, payload.clientSeed);
+    const r = spinRouletteWheel(this.state, this.now());
     if (!r.ok) return reject(mapRejection(r.code), r.message);
     this.clearBettingTimer();
     this.state = r.state;
     const outcome = r.value;
     const roundId = this.state.roundId;
     const bets = this.state.bets.map((b) => ({ ...b, numbers: [...b.numbers] }));
+    // Remember each bettor's layout for `roulette_rebet`.
+    const layouts = new Map<string, BetLayout[]>();
+    for (const b of bets) {
+      const list = layouts.get(b.playerId) ?? [];
+      list.push({ betType: b.betType, numbers: [...b.numbers], amount: b.amount });
+      layouts.set(b.playerId, list);
+    }
+    for (const [id, list] of layouts) this.lastRoundBets.set(id, list);
 
     // Pay winners straight back into their lobby wallets.
     const scope = this.descriptor.walletScope;
@@ -299,6 +451,12 @@ export class RouletteTableController {
       })),
       serverSeedHash: outcome.serverSeedHash,
       serverSeed: outcome.serverSeedHex,
+      nonce: this.state.nonce,
+      seatClientSeeds: this.state.clientSeeds.map((c) => ({
+        seatIndex: c.seatIndex,
+        playerId: c.playerId,
+        clientSeed: c.clientSeed,
+      })),
       newBalances,
       ts: this.now(),
     };
@@ -322,6 +480,7 @@ export class RouletteTableController {
     this.settleTimer = null;
     this.state = startNewRouletteRound(this.state, this.now());
     for (const id of [...this.names.keys()]) if (!this.viewers.has(id)) this.names.delete(id);
+    for (const id of [...this.lastRoundBets.keys()]) if (!this.viewers.has(id)) this.lastRoundBets.delete(id);
     this.broadcastSnapshots();
   }
 

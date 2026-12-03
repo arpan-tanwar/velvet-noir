@@ -2,12 +2,14 @@
 
 /** Small reusable 3D pieces: cards, chips, name plates, figures, light cones. */
 import type { CardView, EquippedCosmetics } from '@velvet-noir/shared-events';
-import { ThreeEvent, useFrame } from '@react-three/fiber';
-import { Ref, useEffect, useMemo, useRef } from 'react';
+import { ThreeEvent, useFrame, useThree } from '@react-three/fiber';
+import { Ref, RefObject, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
+import { noirAudio, stereoPanTo } from '../audio/noirAudio';
 import { curlCorner } from './cardCurl';
+import { cardSlabGeometry } from './cardMesh';
 import { CHIP_COLOR } from './chipAnimation';
-import { bubbleTexture, CardBackSkin, cardTexture, LabelLine, labelTexture } from './textures';
+import { bubbleTexture, CardBackSkin, cardTexture, LabelLine, labelTextureCached } from './textures';
 
 export const GOLD = '#d4af37';
 export const CRIMSON = '#e62e25';
@@ -15,7 +17,159 @@ export const CRIMSON = '#e62e25';
 export const CARD_W = 0.17;
 export const CARD_H = 0.245;
 
-const cardGeometry = new THREE.PlaneGeometry(CARD_W, CARD_H);
+/**
+ * Vertical lift keeping a tilted card's near edge on, not in, the felt: the tilt
+ * drops that edge by sin(tilt) * CARD_H / 2, and a hair more keeps it off the cloth.
+ * Scales with the card (it is applied inside the card's scaled group).
+ */
+export function cardTiltLiftY(tilt: number): number {
+  return tilt !== 0 ? Math.sin(Math.abs(tilt)) * (CARD_H / 2) + 0.002 : 0;
+}
+
+const cardGeometry = cardSlabGeometry(CARD_W, CARD_H);
+
+const cardMaterials = new Map<THREE.Texture, THREE.MeshStandardMaterial>();
+/** Lit linen card stock that catches overhead banker lamps and casts/receives soft shadows. */
+function cardMaterial(map: THREE.Texture): THREE.MeshStandardMaterial {
+  let m = cardMaterials.get(map);
+  if (!m) {
+    m = new THREE.MeshStandardMaterial({
+      map,
+      // Held below white and kept matte: under the table lamps a brighter, glossier
+      // face clips and the pips wash out to blank cream.
+      color: '#bdb8ae',
+      roughness: 0.68,
+      metalness: 0,
+    });
+    cardMaterials.set(map, m);
+  }
+  return m;
+}
+
+export type Vec3Tuple = [number, number, number];
+
+/** Seconds a dealt card spends in the air. */
+export const DEAL_SECONDS = 0.42;
+const REVEAL_SECONDS = 0.38;
+
+const DEAL_PAN_TMP = new THREE.Vector3();
+
+/**
+ * Flies a freshly mounted card from `from` (world space, usually the shoe) to its
+ * rest place with a little spin, then flips a face-up card over as it lands.
+ * Cards that mount without `from` simply appear in place.
+ */
+export function useDealIn(
+  outer: RefObject<THREE.Group | null>,
+  flipper: RefObject<THREE.Group | null>,
+  position: Vec3Tuple,
+  yaw: number,
+  flip: boolean,
+  from: Vec3Tuple | undefined,
+  delay: number,
+  pan?: number
+) {
+  // Latched at mount: the table only passes `from` on the render where the card is
+  // dealt, and a later re-render must not strand the card mid-flight.
+  const [origin] = useState(() => from);
+  const deal = useRef({
+    t: -delay,
+    start: null as THREE.Vector3 | null,
+    done: !origin,
+    voiced: false,
+  });
+  useFrame((state, dt) => {
+    const d = deal.current;
+    const g = outer.current;
+    if (d.done || !g || !g.parent || !origin) return;
+    if (!d.start) d.start = g.parent.worldToLocal(new THREE.Vector3(...origin));
+    d.t += Math.min(dt, 0.05);
+    g.visible = d.t >= 0;
+    if (d.t >= 0 && !d.voiced) {
+      d.voiced = true;
+      let audioPan = pan;
+      if (audioPan === undefined && state?.camera) {
+        g.getWorldPosition(DEAL_PAN_TMP);
+        audioPan = stereoPanTo(
+          state.camera.position.x,
+          state.camera.position.z,
+          state.camera.rotation.y,
+          DEAL_PAN_TMP.x,
+          DEAL_PAN_TMP.z
+        );
+      }
+      noirAudio.play('card', audioPan);
+    }
+    const k = Math.min(1, Math.max(0, d.t / DEAL_SECONDS));
+    const e = 1 - (1 - k) ** 3;
+    g.position.set(
+      d.start.x + (position[0] - d.start.x) * e,
+      d.start.y + (position[1] - d.start.y) * e + Math.sin(Math.PI * k) * 0.09,
+      d.start.z + (position[2] - d.start.z) * e
+    );
+    g.rotation.y = yaw + (1 - e) * 2.6;
+    const turn = Math.min(1, Math.max(0, (k - 0.35) / 0.65));
+    if (flipper.current) flipper.current.rotation.z = flip ? Math.PI * (1 - turn * turn * (3 - 2 * turn)) : 0;
+    if (k >= 1) {
+      d.done = true;
+      g.visible = true;
+      g.position.set(...position);
+      g.rotation.y = yaw;
+      if (flipper.current) flipper.current.rotation.z = 0;
+    }
+  });
+}
+
+/** Plays a tactile lift-and-180-flip whenever a mounted card turns face-up. */
+function useRevealFlip(
+  flipper: RefObject<THREE.Group | null>,
+  lift: RefObject<THREE.Group | null>,
+  outer: RefObject<THREE.Group | null>,
+  faceUp: boolean,
+  pan?: number
+) {
+  const camera = useThree((s) => s.camera);
+  const prev = useRef(faceUp);
+  const anim = useRef(REVEAL_SECONDS);
+  useEffect(() => {
+    if (!prev.current && faceUp) {
+      anim.current = 0;
+      let audioPan = pan;
+      if (audioPan === undefined && camera && outer.current) {
+        outer.current.getWorldPosition(DEAL_PAN_TMP);
+        audioPan = stereoPanTo(
+          camera.position.x,
+          camera.position.z,
+          camera.rotation.y,
+          DEAL_PAN_TMP.x,
+          DEAL_PAN_TMP.z
+        );
+      }
+      noirAudio.play('cardFlip', audioPan);
+    }
+    prev.current = faceUp;
+  }, [faceUp, pan, camera, outer]);
+  useFrame((_, dt) => {
+    if (anim.current >= REVEAL_SECONDS) return;
+    anim.current = Math.min(REVEAL_SECONDS, anim.current + Math.min(dt, 0.05));
+    const k = anim.current / REVEAL_SECONDS;
+    const smooth = k * k * (3 - 2 * k);
+    if (flipper.current) {
+      flipper.current.rotation.z = Math.PI * (1 - smooth);
+      flipper.current.rotation.x = Math.sin(Math.PI * k) * 0.14;
+    }
+    if (lift.current) {
+      lift.current.position.y = Math.sin(Math.PI * k) * 0.055;
+    }
+    if (k >= 1) {
+      if (flipper.current) {
+        flipper.current.rotation.z = 0;
+        flipper.current.rotation.x = 0;
+      }
+      if (lift.current) lift.current.position.y = 0;
+    }
+  });
+}
 
 /** A card lying flat on the felt; `tilt` lifts its far edge toward the viewer. */
 export function Card3D({
@@ -25,27 +179,50 @@ export function Card3D({
   tilt = 0,
   scale = 1,
   skin,
+  dealFrom,
+  dealDelay = 0,
+  pan,
 }: {
   card: CardView;
-  position: [number, number, number];
+  position: Vec3Tuple;
   yaw?: number;
   tilt?: number;
   scale?: number;
   /** Design of the back; faces are the same in every deck. */
   skin?: CardBackSkin;
+  /** World point the card is dealt from when it first appears. */
+  dealFrom?: Vec3Tuple;
+  dealDelay?: number;
+  pan?: number;
 }) {
+  const outer = useRef<THREE.Group>(null);
+  const lift = useRef<THREE.Group>(null);
+  const flipper = useRef<THREE.Group>(null);
+  useDealIn(outer, flipper, position, yaw, card.faceUp, dealFrom, dealDelay, pan);
+  useRevealFlip(flipper, lift, outer, card.faceUp, pan);
   return (
-    <group position={position} rotation={[0, yaw, 0]} scale={scale}>
-      <group rotation={[tilt, 0, 0]}>
-        <mesh geometry={cardGeometry} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.003, 0]}>
-          {/* Unlit, so ranks and suits keep their true colour under any lamp. */}
-          <meshBasicMaterial
-            map={cardTexture(card, skin)}
-            color="#e4e0d8"
-            toneMapped={false}
-            side={THREE.DoubleSide}
-          />
-        </mesh>
+    <group
+      ref={outer}
+      position={position}
+      rotation={[0, yaw, 0]}
+      scale={scale}
+      visible={!dealFrom || dealDelay <= 0}
+      userData={{ cardRest: position }}
+    >
+      <group ref={lift}>
+        <group position={[0, cardTiltLiftY(tilt), 0]} rotation={[tilt, 0, 0]}>
+          <group ref={flipper}>
+            {/* Face (and paper edge) up, the back underneath. */}
+            <mesh
+              geometry={cardGeometry}
+              rotation={[-Math.PI / 2, 0, 0]}
+              position={[0, 0.003, 0]}
+              castShadow
+              receiveShadow
+              material={[cardMaterial(cardTexture(card, skin)), cardMaterial(cardTexture({ ...card, faceUp: false }, skin))]}
+            />
+          </group>
+        </group>
       </group>
     </group>
   );
@@ -62,19 +239,29 @@ export function PeekCard({
   scale = 1,
   skin,
   onPeek,
+  dealFrom,
+  dealDelay = 0,
+  pan,
 }: {
   card: CardView;
-  position: [number, number, number];
+  position: Vec3Tuple;
   tilt?: number;
   scale?: number;
   skin?: CardBackSkin;
   onPeek?: () => void;
+  dealFrom?: Vec3Tuple;
+  dealDelay?: number;
+  pan?: number;
 }) {
+  const outer = useRef<THREE.Group>(null);
+  const flipper = useRef<THREE.Group>(null);
+  useDealIn(outer, flipper, position, 0, false, dealFrom, dealDelay, pan);
   const lift = useRef<THREE.Group>(null);
+  useRevealFlip(flipper, lift, outer, card.faceUp, pan);
   const hovered = useRef(false);
   const amount = useRef(0);
   const { geometry, flat } = useMemo(() => {
-    const g = new THREE.PlaneGeometry(CARD_W, CARD_H, 10, 14);
+    const g = cardSlabGeometry(CARD_W, CARD_H, { segX: 8, segY: 12 });
     return { geometry: g, flat: Float32Array.from(g.getAttribute('position').array) };
   }, []);
   useEffect(
@@ -108,30 +295,34 @@ export function PeekCard({
   };
 
   return (
-    <group position={position} scale={scale}>
+    <group
+      ref={outer}
+      position={position}
+      scale={scale}
+      visible={!dealFrom || dealDelay <= 0}
+      userData={{ cardRest: position }}
+    >
       <group ref={lift}>
-        <group rotation={[tilt, 0, 0]}>
-          <mesh
-            geometry={geometry}
-            rotation={[-Math.PI / 2, 0, 0]}
-            position={[0, 0.003, 0]}
-            onPointerOver={(e: ThreeEvent<PointerEvent>) => {
-              e.stopPropagation();
-              point(true);
-            }}
-            onPointerOut={() => point(false)}
-            onClick={(e: ThreeEvent<MouseEvent>) => {
-              e.stopPropagation();
-              onPeek?.();
-            }}
-          >
-            <meshBasicMaterial
-              map={cardTexture(card, skin)}
-              color="#e4e0d8"
-              toneMapped={false}
-              side={THREE.DoubleSide}
+        <group position={[0, cardTiltLiftY(tilt), 0]} rotation={[tilt, 0, 0]}>
+          <group ref={flipper}>
+            <mesh
+              geometry={geometry}
+              rotation={[-Math.PI / 2, 0, 0]}
+              position={[0, 0.003, 0]}
+              castShadow
+              receiveShadow
+              material={[cardMaterial(cardTexture(card, skin)), cardMaterial(cardTexture({ ...card, faceUp: false }, skin))]}
+              onPointerOver={(e: ThreeEvent<PointerEvent>) => {
+                e.stopPropagation();
+                point(true);
+              }}
+              onPointerOut={() => point(false)}
+              onClick={(e: ThreeEvent<MouseEvent>) => {
+                e.stopPropagation();
+                onPeek?.();
+              }}
             />
-          </mesh>
+          </group>
         </group>
       </group>
     </group>
@@ -176,199 +367,119 @@ export function SpeechBubble({
   );
 }
 
-export const chipGeometry = new THREE.CylinderGeometry(0.052, 0.052, 0.016, 20);
+/** Chip size: a casino chip's proportions, a touch larger than life to read from a chair. */
+export const CHIP_RADIUS = 0.042;
+export const CHIP_THICKNESS = 0.0085;
+/** Rise per chip in a stack. */
+export const CHIP_STEP = 0.0092;
+
+/**
+ * A chip with a bevelled rim, six white edge spots running over onto both faces
+ * and a pale inlay ring. The `spot` attribute (0..1) whitens the tint there.
+ */
+export const chipGeometry = (() => {
+  const R = CHIP_RADIUS;
+  const h = CHIP_THICKNESS / 2;
+  const profile = [
+    [0, -h],
+    [R * 0.6, -h],
+    [R * 0.66, -h],
+    [R * 0.94, -h],
+    [R, -h * 0.7],
+    [R, h * 0.7],
+    [R * 0.94, h],
+    [R * 0.66, h],
+    [R * 0.6, h],
+    [0, h],
+  ].map(([r, y]) => new THREE.Vector2(r, y));
+  const lathe = new THREE.LatheGeometry(profile, 36);
+  const g = lathe.toNonIndexed();
+  lathe.dispose();
+  g.deleteAttribute('uv');
+  const pos = g.getAttribute('position') as THREE.BufferAttribute;
+  const spot = new Float32Array(pos.count);
+  for (let t = 0; t < pos.count; t += 3) {
+    let x = 0;
+    let z = 0;
+    let r = 0;
+    for (let k = 0; k < 3; k++) {
+      x += pos.getX(t + k) / 3;
+      z += pos.getZ(t + k) / 3;
+    }
+    r = Math.hypot(x, z);
+    const sector = Math.floor(((Math.atan2(z, x) + Math.PI) / (Math.PI * 2)) * 12) % 2;
+    const v = r > R * 0.8 ? sector : r > R * 0.6 && r < R * 0.66 ? 0.55 : 0;
+    spot.fill(v, t, t + 3);
+  }
+  g.setAttribute('spot', new THREE.BufferAttribute(spot, 1));
+  g.computeVertexNormals();
+  return g;
+})();
+
+/** Whitens a chip's spots and inlay over its colour (instance tint or material). */
+export function withChipSpots<M extends THREE.Material>(material: M, key: string): M {
+  const previous = material.onBeforeCompile;
+  material.onBeforeCompile = (shader, renderer) => {
+    previous.call(material, shader, renderer);
+    shader.vertexShader = shader.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float spot;\nvarying float vSpot;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvSpot = spot;');
+    shader.fragmentShader = shader.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vSpot;')
+      .replace('#include <color_fragment>', '#include <color_fragment>\ndiffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.92, 0.89, 0.82), vSpot);');
+  };
+  const base = material.customProgramCacheKey.bind(material);
+  material.customProgramCacheKey = () => `${base()}|chip-spots-${key}`;
+  return material;
+}
+
 const chipMaterials = new Map<number, THREE.MeshStandardMaterial>();
 
 export function chipMaterial(value: number): THREE.MeshStandardMaterial {
   let material = chipMaterials.get(value);
   if (!material) {
-    material = new THREE.MeshStandardMaterial({
-      color: CHIP_COLOR[value] ?? GOLD,
-      emissive: CHIP_COLOR[value] ?? GOLD,
-      emissiveIntensity: 0.18,
-      roughness: 0.35,
-      metalness: 0.35,
-    });
+    material = withChipSpots(
+      new THREE.MeshStandardMaterial({
+        color: CHIP_COLOR[value] ?? GOLD,
+        emissive: CHIP_COLOR[value] ?? GOLD,
+        emissiveIntensity: 0.18,
+        roughness: 0.35,
+        metalness: 0.35,
+      }),
+      'flight'
+    );
     chipMaterials.set(value, material);
   }
   return material;
 }
 
-/** Camera-facing name plate rendered from a canvas, with no font downloads. */
+/** Camera-facing name plate rendered from a cached canvas, with no font downloads. */
 export function Plate({
   lines,
   position,
   width = 0.8,
   border,
+  visible = true,
 }: {
   lines: readonly LabelLine[];
   position: [number, number, number];
   width?: number;
   border?: string;
+  /** Hidden while the game's own panel is open and already says the same thing. */
+  visible?: boolean;
 }) {
   const key = JSON.stringify([lines, border]);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const label = useMemo(() => labelTexture(lines, { border }), [key]);
-  useEffect(() => () => label.texture.dispose(), [label]);
+  const label = useMemo(() => labelTextureCached(lines, { border }), [key]);
   return (
-    <sprite position={position} scale={[width, width / label.aspect, 1]}>
+    <sprite position={position} scale={[width, width / label.aspect, 1]} visible={visible}>
       <spriteMaterial map={label.texture} transparent depthWrite={false} toneMapped={false} />
     </sprite>
   );
 }
 
-const PRESET_SUITS: Record<string, { coat: string; hat: string }> = {
-  inspector: { coat: '#3a3c46', hat: '#14151b' },
-  widow: { coat: '#4a1020', hat: '#1b0b10' },
-  broker: { coat: '#18283f', hat: '#c4a14a' },
-  drifter: { coat: '#4a3a28', hat: '#2a2118' },
-  regular: { coat: '#232127', hat: '#7c1713' },
-};
-
-const FIGURE = {
-  leg: new THREE.CylinderGeometry(0.075, 0.06, 1, 8),
-  torso: new THREE.CapsuleGeometry(0.2, 0.34, 4, 12),
-  shoulders: new THREE.CapsuleGeometry(0.1, 0.3, 4, 10),
-  arm: new THREE.CapsuleGeometry(0.052, 0.3, 3, 8),
-  hand: new THREE.SphereGeometry(0.048, 8, 6),
-  collar: new THREE.ConeGeometry(0.085, 0.14, 4),
-  tie: new THREE.BoxGeometry(0.045, 0.24, 0.02),
-  head: new THREE.SphereGeometry(0.135, 16, 12),
-  brim: new THREE.CylinderGeometry(0.2, 0.2, 0.022, 20),
-  crown: new THREE.CylinderGeometry(0.11, 0.13, 0.13, 20),
-  band: new THREE.CylinderGeometry(0.134, 0.134, 0.028, 20),
-  lapel: new THREE.BoxGeometry(0.032, 0.26, 0.014),
-  cuff: new THREE.CylinderGeometry(0.058, 0.058, 0.045, 10),
-  watch: new THREE.CylinderGeometry(0.064, 0.064, 0.028, 12),
-  gem: new THREE.OctahedronGeometry(0.018, 0),
-};
-
-const figureMaterials = new Map<string, THREE.MeshStandardMaterial>();
-
-/** Guests share one material per colour, solid or faded. */
-function figureMaterial(color: string, dimmed: boolean, metalness = 0.2): THREE.MeshStandardMaterial {
-  const key = `${color}:${dimmed}:${metalness}`;
-  let material = figureMaterials.get(key);
-  if (!material) {
-    material = new THREE.MeshStandardMaterial({
-      color,
-      metalness,
-      roughness: 0.6,
-      transparent: dimmed,
-      opacity: dimmed ? 0.35 : 1,
-    });
-    figureMaterials.set(key, material);
-  }
-  return material;
-}
-
-/**
- * Stylised Noir figure, about 1.75 tall, facing its local -z.
- * Seated figures drop their legs and sit on stool height.
- */
-export function NoirFigure({
-  preset,
-  bot = false,
-  seated = false,
-  dimmed = false,
-  phase = 0,
-  cosmetics,
-}: {
-  preset: string;
-  bot?: boolean;
-  seated?: boolean;
-  dimmed?: boolean;
-  phase?: number;
-  /** Wardrobe pieces worn: only their accents are drawn. */
-  cosmetics?: EquippedCosmetics;
-}) {
-  const torso = useRef<THREE.Group>(null);
-  const suit = PRESET_SUITS[bot ? 'regular' : preset] ?? PRESET_SUITS.inspector;
-  useFrame(({ clock }) => {
-    if (torso.current) torso.current.position.y = Math.sin(clock.elapsedTime * 1.4 + phase) * 0.012;
-  });
-  const hip = seated ? 0.72 : 0.78;
-  const tuxedo = cosmetics?.suit === 'onyx-tuxedo';
-  const coat = figureMaterial(tuxedo ? '#09090d' : suit.coat, dimmed, tuxedo ? 0.5 : 0.2);
-  const hat = figureMaterial(suit.hat, dimmed);
-  const skin = figureMaterial('#caa489', dimmed);
-  const accent = figureMaterial(bot ? CRIMSON : GOLD, dimmed, 0.8);
-  // Arms reach for the table when seated and hang when standing.
-  const reach = seated ? 0.95 : 0.1;
-  return (
-    <group>
-      {!seated &&
-        [-0.1, 0.1].map((x) => (
-          <mesh
-            key={x}
-            geometry={FIGURE.leg}
-            material={figureMaterial('#0c0d12', dimmed)}
-            position={[x, hip / 2, 0]}
-            scale={[1, hip, 1]}
-            castShadow
-          />
-        ))}
-      <group ref={torso}>
-        <mesh geometry={FIGURE.torso} material={coat} position={[0, hip + 0.31, 0]} castShadow />
-        <mesh geometry={FIGURE.shoulders} material={coat} position={[0, hip + 0.47, 0]} rotation={[0, 0, Math.PI / 2]} />
-        {[-0.25, 0.25].map((x) => (
-          <group key={x} position={[x, hip + 0.46, 0]} rotation={[reach, 0, 0]}>
-            <mesh geometry={FIGURE.arm} material={coat} position={[0, -0.18, 0]} />
-            <mesh geometry={FIGURE.hand} material={skin} position={[0, -0.4, 0]} />
-            {cosmetics?.cuffs === 'crimson-cuffs' && (
-              <mesh
-                name="cosmetic:cuffs"
-                geometry={FIGURE.cuff}
-                material={figureMaterial('#b01227', dimmed)}
-                position={[0, -0.335, 0]}
-              />
-            )}
-            {/* Facing -z, the left wrist is at -x. */}
-            {x < 0 && cosmetics?.watch === 'gold-chronograph' && (
-              <mesh
-                name="cosmetic:watch"
-                geometry={FIGURE.watch}
-                material={figureMaterial(GOLD, dimmed, 0.9)}
-                position={[0, -0.355, 0]}
-              />
-            )}
-            {x > 0 && cosmetics?.ring === 'emerald-signet' && (
-              <mesh
-                name="cosmetic:ring"
-                geometry={FIGURE.gem}
-                material={figureMaterial('#10c47a', dimmed, 0.7)}
-                position={[0, -0.41, -0.045]}
-              />
-            )}
-          </group>
-        ))}
-        <mesh
-          geometry={FIGURE.collar}
-          material={figureMaterial('#e9e4d8', dimmed)}
-          position={[0, hip + 0.49, -0.165]}
-          rotation={[Math.PI, Math.PI / 4, 0]}
-          scale={[1, 1, 0.45]}
-        />
-        <mesh geometry={FIGURE.tie} material={accent} position={[0, hip + 0.37, -0.2]} />
-        {tuxedo &&
-          [-0.065, 0.065].map((x) => (
-            <mesh
-              key={x}
-              name="cosmetic:suit"
-              geometry={FIGURE.lapel}
-              material={figureMaterial('#3b3d4c', dimmed, 0.85)}
-              position={[x, hip + 0.38, -0.198]}
-              rotation={[0, 0, x > 0 ? -0.22 : 0.22]}
-            />
-          ))}
-        <mesh geometry={FIGURE.head} material={skin} position={[0, hip + 0.72, 0]} castShadow />
-        <mesh geometry={FIGURE.brim} material={hat} position={[0, hip + 0.82, 0]} />
-        <mesh geometry={FIGURE.crown} material={hat} position={[0, hip + 0.89, 0]} />
-        <mesh geometry={FIGURE.band} material={accent} position={[0, hip + 0.845, 0]} />
-      </group>
-    </group>
-  );
-}
+export { FIGURE_DIMS, NoirFigure, resolveLook } from './NoirFigure';
+export type { ArmJoints, FigureAnimator, FigureReaction, FigureRig, LegJoints } from './NoirFigure';
 
 const coneVertex = `
   varying vec2 vUv;

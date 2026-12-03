@@ -127,6 +127,8 @@ describe('Socket.io gateway integration (real socket.io-client connections)', ()
       logger: silentLogger,
       graceMs: GRACE_MS,
       emoteCooldownMs: 0,
+      // Back-to-back spins below; the slot cooldown has its own test in wave2a.test.ts.
+      actionCooldownsMs: { slot_spin: 0 },
       timings: {
         turnTimeoutMs: 10_000,
         autoStartDelayMs: null,
@@ -299,7 +301,7 @@ describe('Socket.io gateway integration (real socket.io-client connections)', ()
       lobbyType: 'public',
       roomCode: 'PUBLIC-1',
     });
-    expect(hijackAttempt).toMatchObject({ event: 'join_lobby', code: 'UNAUTHENTICATED' });
+    expect(hijackAttempt).toMatchObject({ event: 'join_lobby', code: 'INVALID_SESSION' });
     attacker.close();
 
     // --- reconnect with the same playerId and valid sessionToken before grace expiry
@@ -393,12 +395,23 @@ describe('Socket.io gateway integration (real socket.io-client connections)', ()
     expect(await c.waitFor('action_rejected', (r) => r.event === 'sync_state', m)).toMatchObject({ code: 'ROOM_NOT_FOUND' });
   });
   it('POST /api/economy/:id/reload tops up a busted player (closed loop) and pushes fresh lobby_state', async () => {
-    const post = (id: string) => fetch(`${url}/api/economy/${encodeURIComponent(id)}/reload`, { method: 'POST' });
-    expect((await post('nobody-here')).status).toBe(404);
+    let token = '';
+    const post = (id: string, t: string | null = token) =>
+      fetch(`${url}/api/economy/${encodeURIComponent(id)}/reload`, {
+        method: 'POST',
+        headers: t === null ? {} : { 'x-session-token': t },
+      });
+    // No live session for this player -> no token can match.
+    expect((await post('nobody-here', null)).status).toBe(401);
 
     const c = await client();
-    await joinPublic(c, 'buster');
+    const joined = await joinPublic(c, 'buster');
+    token = joined.sessionToken!;
+    expect(token.length).toBeGreaterThanOrEqual(16);
     await server.progression.idle();
+    // Session token is mandatory and must match the player.
+    expect((await post('buster', null)).status).toBe(401);
+    expect((await post('buster', 'x'.repeat(48))).status).toBe(403);
     const healthy = await post('buster');
     expect(healthy.status).toBe(409);
     expect(await healthy.json()).toMatchObject({ error: 'NOT_ELIGIBLE', bankroll: 10_000, threshold: 500, target: 2_500 });
@@ -410,8 +423,14 @@ describe('Socket.io gateway integration (real socket.io-client connections)', ()
     expect(await ok.json()).toEqual({ playerId: 'buster', granted: 2_400, bankroll: 2_500, threshold: 500, target: 2_500 });
     expect((await c.waitFor('progression_updated', (e) => e.reason === 'house-reload', since)).bankroll).toBe(2_500);
     expect((await c.waitFor('lobby_state', (st) => st.yourChips === 2_500, since)).yourPlayerId).toBe('buster');
-    const profile = (await (await fetch(`${url}/api/economy/buster`)).json()) as { bankroll: number };
+    expect((await fetch(`${url}/api/economy/buster`)).status).toBe(401);
+    expect((await fetch(`${url}/api/economy/buster?sessionToken=wrong-token-0123456789`)).status).toBe(403);
+    const profile = (await (
+      await fetch(`${url}/api/economy/buster`, { headers: { 'x-session-token': token } })
+    ).json()) as { bankroll: number };
     expect(profile.bankroll).toBe(2_500);
+    const viaQuery = await fetch(`${url}/api/economy/buster?sessionToken=${encodeURIComponent(token)}`);
+    expect(viaQuery.status).toBe(200);
     expect((await post('buster')).status).toBe(409);
   });
 

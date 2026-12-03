@@ -1,4 +1,4 @@
-import { totalXpForLevel } from '@velvet-noir/db';
+import { computeBarDrinkXp, totalXpForLevel } from '@velvet-noir/db';
 import { describe, expect, it } from 'vitest';
 import { MISSION_CATALOG, MissionManager } from '../state/missionManager';
 import { GLOBAL_WALLET_SCOPE } from '../state/stateStore';
@@ -29,7 +29,10 @@ describe('Room tiers & level gating', () => {
       unlockedRooms: ['bronze-floor'],
       unlockedCosmetics: [],
     });
-    expect(state.missions!.map((m) => m.id)).toEqual(MISSION_CATALOG.map((m) => m.id));
+    // One-time catalog first, then today's three rotating daily missions.
+    expect(state.missions!.slice(0, MISSION_CATALOG.length).map((m) => m.id)).toEqual(MISSION_CATALOG.map((m) => m.id));
+    expect(state.missions!.slice(MISSION_CATALOG.length).every((m) => m.id.startsWith('daily:'))).toBe(true);
+    expect(state.missions).toHaveLength(MISSION_CATALOG.length + 3);
     expect(state.missions!.every((m) => m.current === 0 && !m.completed)).toBe(true);
     await walletMatchesEconomy(h, 'alice');
   });
@@ -89,7 +92,8 @@ describe('Room tiers & level gating', () => {
 
 describe('Missions, XP & cosmetic unlocks', () => {
   it('MissionManager applies cumulative and REACH_LEVEL metrics exactly once', () => {
-    const mm = new MissionManager();
+    // One-time catalog only (the rotating daily pool is covered in wave2a.test.ts).
+    const mm = new MissionManager(MISSION_CATALOG, []);
     let r = mm.apply({}, [{ metric: 'CHIPS_WON_TOTAL', value: 9_000 }], 1);
     expect(r.newlyCompleted).toEqual([]);
     r = mm.apply(r.progress, [{ metric: 'CHIPS_WON_TOTAL', value: 9_000 }, { metric: 'REACH_LEVEL', value: 6 }], 2);
@@ -142,7 +146,7 @@ describe('Missions, XP & cosmetic unlocks', () => {
     expect(await h.wallet('p2')).toBe(9_000 + reward('first-blood').rewardChips);
   });
 
-  it('Velvet Regular: order_bar_drink deducts chips, +25 XP, broadcasts and unlocks champagne-flute', async () => {
+  it('Velvet Regular: order_bar_drink deducts chips, price-scaled XP, broadcasts and unlocks champagne-flute', async () => {
     const h = await createHarness({ progression: true });
     await h.join('eve');
     await h.join('watcher');
@@ -151,14 +155,16 @@ describe('Missions, XP & cosmetic unlocks', () => {
     const served = h.broadcaster.events.filter((e) => e.event === 'bar_drink_served');
     expect(served).toHaveLength(1);
     expect(served[0]!.target).toEqual({ kind: 'lobby', roomCode: 'PUBLIC-1' });
-    expect(h.broadcaster.lastForPlayer('eve', 'progression_updated')).toMatchObject({ xp: 25, reason: 'bar-drink' });
+    // Drink XP scales with price (1 XP / 25 chips): the 50-chip Negroni earns 2 XP, not a flat 25.
+    expect(computeBarDrinkXp(50)).toBe(2);
+    expect(h.broadcaster.lastForPlayer('eve', 'progression_updated')).toMatchObject({ xp: computeBarDrinkXp(50), reason: 'bar-drink' });
 
     await h.lobbyManager.orderBarDrink('eve', { roomCode: 'PUBLIC-1', drinkId: 'onyx-espresso' });
     await h.settle();
     const m = reward('velvet-regular');
     expect(await h.wallet('eve')).toBe(10_000 - 50 - 25 + m.rewardChips);
     const view = (await h.progression!.view('eve'))!;
-    expect(view.xp).toBe(25 + 25 + m.rewardXp);
+    expect(view.xp).toBe(computeBarDrinkXp(50) + computeBarDrinkXp(25) + m.rewardXp);
     expect(view.unlockedCosmetics).toEqual(['champagne-flute']);
     expect(view.missions.find((x) => x.id === 'velvet-regular')).toMatchObject({ current: 2, completed: true, claimed: true });
     await walletMatchesEconomy(h, 'eve');

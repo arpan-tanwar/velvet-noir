@@ -19,6 +19,9 @@ build/
 coverage/
 *.log
 
+# Python caches
+__pycache__/
+
 # OS & tool artifacts
 .DS_Store
 .vercel/

@@ -2,58 +2,15 @@ import { EvtSlotSpinResult, RejectionCode } from '@velvet-noir/shared-protocol';
 import {
   HmacSha512DigestStream,
   generateServerSeed,
+  hashServerSeed,
   sanitizeClientSeed,
 } from '../crypto/provablyFairShuffle';
+import { NOIR_REEL_STRIP, type SlotSymbol } from './slotSymbols';
 
-export type SlotSymbol =
-  | 'VELVET_7'
-  | 'WILD_NOIR'
-  | 'DIAMOND'
-  | 'CHAMPAGNE'
-  | 'CIGAR'
-  | 'CHERRY';
+export { NOIR_REEL_STRIP, type SlotSymbol } from './slotSymbols';
 
 export const DAILY_FREE_SPINS_COUNT = 3;
 export const DEFAULT_FREE_SPIN_BET = 50;
-
-/**
- * 32-stop weighted reel strip for Vintage 3-Reel Noir Slots.
- * Theoretical RTP ~95.3% with jackpot & wilds.
- */
-export const NOIR_REEL_STRIP: readonly SlotSymbol[] = [
-  'CHERRY',     // 1
-  'CIGAR',      // 2
-  'CHAMPAGNE',  // 3
-  'CIGAR',      // 4
-  'DIAMOND',    // 5
-  'CIGAR',      // 6
-  'CHERRY',     // 7
-  'WILD_NOIR',  // 8
-  'CHAMPAGNE',  // 9
-  'CIGAR',      // 10
-  'CHERRY',     // 11
-  'VELVET_7',   // 12
-  'CIGAR',      // 13
-  'CHAMPAGNE',  // 14
-  'CIGAR',      // 15
-  'DIAMOND',    // 16
-  'CHERRY',     // 17
-  'CIGAR',      // 18
-  'CHAMPAGNE',  // 19
-  'CIGAR',      // 20
-  'CHERRY',     // 21
-  'CIGAR',      // 22
-  'DIAMOND',    // 23
-  'CIGAR',      // 24
-  'CHAMPAGNE',  // 25
-  'CIGAR',      // 26
-  'CHERRY',     // 27
-  'CIGAR',      // 28
-  'CHAMPAGNE',  // 29
-  'CIGAR',      // 30
-  'CHERRY',     // 31
-  'VELVET_7',   // 32
-];
 
 export interface SlotPlayerState {
   playerId: string;
@@ -109,10 +66,41 @@ export function refreshDailyFreeSpins(
 const SYMBOL_MULTIPLIER_3: Record<Exclude<SlotSymbol, 'WILD_NOIR'>, number> = {
   VELVET_7: 50,
   DIAMOND: 15,
-  CHAMPAGNE: 10,
-  CIGAR: 6,
+  CHAMPAGNE: 12,
+  CIGAR: 5,
   CHERRY: 4,
 };
+
+/**
+ * Server-side pre-commitment for a slot spin. The server publishes `serverSeedHash`
+ * BEFORE the player spins, then passes the same pair into `spinNoirSlots` and
+ * reveals `serverSeed` with the result.
+ */
+export interface SlotCommitment {
+  serverSeed: string;
+  serverSeedHash: string;
+}
+
+export function createSlotCommitment(): SlotCommitment {
+  const seed = generateServerSeed();
+  return { serverSeed: seed.serverSeedHex, serverSeedHash: seed.serverSeedHash };
+}
+
+/** Exact RTP by full enumeration of every reel stop combination (unit bet). */
+export function computeSlotsTheoreticalRtp(
+  strip: readonly SlotSymbol[] = NOIR_REEL_STRIP
+): { combinations: number; totalReturn: number; rtp: number } {
+  let totalReturn = 0;
+  for (const a of strip) {
+    for (const b of strip) {
+      for (const c of strip) {
+        totalReturn += evaluateSlotPaytable([a, b, c], 1).multiplier;
+      }
+    }
+  }
+  const combinations = strip.length ** 3;
+  return { combinations, totalReturn, rtp: totalReturn / combinations };
+}
 
 /**
  * Evaluates a 3-reel spin against the Vintage Noir paytable.
@@ -162,8 +150,22 @@ export function spinNoirSlots(
   betAmount: number,
   useFreeSpin = false,
   clientSeed = '',
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  commitment?: SlotCommitment
 ): SlotSpinResponse {
+  if (commitment) {
+    const normalized = commitment.serverSeed.trim().toLowerCase();
+    if (
+      normalized.length === 0 ||
+      hashServerSeed(normalized) !== commitment.serverSeedHash.trim().toLowerCase()
+    ) {
+      return {
+        ok: false,
+        code: RejectionCode.INVALID_INPUT,
+        message: 'Server seed does not match pre-committed hash',
+      };
+    }
+  }
   const refreshed = refreshDailyFreeSpins(currentPlayer, nowMs);
 
   if (useFreeSpin) {
@@ -193,7 +195,12 @@ export function spinNoirSlots(
 
   const effectiveBet = useFreeSpin ? DEFAULT_FREE_SPIN_BET : betAmount;
   const nextNonce = refreshed.nonce + 1;
-  const seed = generateServerSeed();
+  const seed = commitment
+    ? {
+        serverSeedHex: commitment.serverSeed.trim().toLowerCase(),
+        serverSeedHash: commitment.serverSeedHash.trim().toLowerCase(),
+      }
+    : generateServerSeed();
   const cleanClientSeed = sanitizeClientSeed(clientSeed, `slot-${refreshed.playerId}`);
   const stream = new HmacSha512DigestStream(seed.serverSeedHex, cleanClientSeed, nextNonce);
 

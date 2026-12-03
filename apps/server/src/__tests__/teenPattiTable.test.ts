@@ -25,15 +25,28 @@ describe('Teen Patti table controller', () => {
     await h.sit('p1', 'teen-patti', 0, 1_000);
     await h.sit('p2', 'teen-patti', 1, 1_000);
     expect(h.tableManager.spectate('spec', { tableId: TABLE, active: true }, 'PUBLIC-1').ok).toBe(true);
+    // The spectator was sent the next hand's hash before any seed for it could be submitted.
+    const preCommit = h.broadcaster.lastForPlayer('spec', 'seed_commitment')!;
+    expect(preCommit.handId).toContain('-next:');
+    expect(h.tableManager.getTable(TABLE)!.snapshotFor('spec').nextServerSeedHash).toBe(preCommit.serverSeedHash);
     h.broadcaster.clear();
 
-    expect(t.deal('p1', { tableId: TABLE }).ok).toBe(true);
+    expect(t.deal('p1', { tableId: TABLE, clientSeed: 'line\nbreak' }).ok).toBe(true);
     expect(t.state.state).toBe(TeenPattiState.BETTING_LOOP);
 
-    const commitments = h.broadcaster.ofEvent('seed_commitment');
+    const all = h.broadcaster.ofEvent('seed_commitment');
+    const commitments = all.filter((c) => !c.handId.includes('-next:'));
     expect(commitments).toHaveLength(3); // p1, p2, spectator
     const commitment = commitments[0];
     expect(commitment.serverSeedHash).toMatch(/^[0-9a-f]{64}$/);
+    // The live hand uses exactly the hash published before the deal ...
+    expect(commitment.nonce).toBe(preCommit.nonce);
+    expect(commitment.serverSeedHash).toBe(preCommit.serverSeedHash);
+    // ... and the following hand is sealed at once.
+    const following = all.filter((c) => c.handId.includes('-next:'));
+    expect(following).toHaveLength(3);
+    expect(following[0]!.nonce).toBe(commitment.nonce + 1);
+    expect(following[0]!.serverSeedHash).not.toBe(commitment.serverSeedHash);
 
     const dealt = h.broadcaster.lastForPlayer('p1', 'deal_cards')!;
     expect(dealt.seatsDealt).toEqual([
@@ -60,13 +73,15 @@ describe('Teen Patti table controller', () => {
     expect(act('p2', 'FOLD').ok).toBe(true);
     const reveal = h.broadcaster.lastForPlayer('spec', 'seed_reveal')!;
     expect(hashServerSeed(reveal.serverSeed)).toBe(commitment.serverSeedHash);
+    // The newline in p1's seed was stripped server-side; the reveal carries the exact seed.
+    expect(reveal.seatClientSeeds).toEqual([
+      { seatIndex: 0, playerId: 'p1', clientSeed: 'line break' },
+      { seatIndex: 1, playerId: 'p2', clientSeed: 'seed-p2' },
+    ]);
     const verified = verifyFairShuffle({
       serverSeedHex: reveal.serverSeed,
-      expectedServerSeedHash: commitment.serverSeedHash,
-      seatedClientSeeds: [
-        { seatIndex: 0, playerId: 'p1', clientSeed: 'seed-p1' },
-        { seatIndex: 1, playerId: 'p2', clientSeed: 'seed-p2' },
-      ],
+      expectedServerSeedHash: preCommit.serverSeedHash,
+      seatedClientSeeds: reveal.seatClientSeeds!,
       nonce: reveal.nonce,
       observedDeck: reveal.deckOrder.map(fromCardView),
     });

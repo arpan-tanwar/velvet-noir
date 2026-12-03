@@ -1,4 +1,5 @@
 import { CardRank, CardSuit, ProtoCard } from '@velvet-noir/shared-protocol';
+import { NOIR_REEL_STRIP, type SlotSymbol } from '../roulette-slots/slotSymbols';
 
 export interface WebSeatClientSeedInput {
   seatIndex: number;
@@ -12,6 +13,7 @@ export interface WebVerifyShuffleInput {
   seatedClientSeeds: readonly WebSeatClientSeedInput[];
   nonce: number;
   observedDeck: readonly ProtoCard[];
+  deckCount?: number;
 }
 
 export interface WebVerifyShuffleResult {
@@ -45,20 +47,29 @@ const ORDERED_RANKS: readonly CardRank[] = [
   CardRank.RANK_A,
 ];
 
-function createOrderedDeckPure(): ProtoCard[] {
+function createOrderedDeckPure(deckCount = 1): ProtoCard[] {
   const deck: ProtoCard[] = [];
-  for (const suit of ORDERED_SUITS) {
-    for (const rank of ORDERED_RANKS) {
-      deck.push({ rank, suit, faceUp: false });
+  for (let d = 0; d < deckCount; d++) {
+    for (const suit of ORDERED_SUITS) {
+      for (const rank of ORDERED_RANKS) {
+        deck.push({ rank, suit, faceUp: false });
+      }
     }
   }
   return deck;
 }
 
-function sanitizeSeedPure(rawSeed: string | undefined, fallback: string): string {
-  const trimmed = (rawSeed ?? '').trim();
+/**
+ * Browser twin of the server's `sanitizeClientSeed`: control characters (newlines, tabs,
+ * NUL, DEL) become a space, then trim and cap at 64 UTF-16 units. Must stay byte-for-byte
+ * identical to the server, or a seed typed with a newline would replay a different deck.
+ */
+export function sanitizeClientSeedWeb(rawSeed: string | undefined, fallback: string): string {
+  const trimmed = (rawSeed ?? '').replace(/[\u0000-\u001f\u007f]+/g, ' ').trim();
   return trimmed.length === 0 ? fallback : trimmed.slice(0, 64);
 }
+
+const sanitizeSeedPure = sanitizeClientSeedWeb;
 
 function toHex(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
@@ -83,26 +94,27 @@ export function concatenateClientSeedsWeb(
     .join('|');
 }
 
-/**
- * Browser-safe WebCrypto SHA-256 + HMAC-SHA512 Provably Fair shuffle verifier.
- */
-export async function verifyFairShuffleWeb(
-  input: WebVerifyShuffleInput
-): Promise<WebVerifyShuffleResult> {
+async function openHmacSha512Session(
+  serverSeedHex: string,
+  expectedServerSeedHash: string,
+  seedString: string,
+  nonce: number
+): Promise<{
+  commitmentMatched: boolean;
+  recomputedHash: string;
+  nextByte: () => Promise<number>;
+}> {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) {
     throw new Error('WebCrypto SubtleCrypto is unavailable in this environment');
   }
-
-  const normalizedServerSeed = input.serverSeedHex.trim().toLowerCase();
+  const normalizedServerSeed = serverSeedHex.trim().toLowerCase();
   const enc = new TextEncoder();
-
   const hashBuf = await subtle.digest('SHA-256', enc.encode(normalizedServerSeed));
   const recomputedHash = toHex(hashBuf);
   const commitmentMatched =
-    recomputedHash === input.expectedServerSeedHash.trim().toLowerCase();
+    recomputedHash === expectedServerSeedHash.trim().toLowerCase();
 
-  const concatenatedClientSeeds = concatenateClientSeedsWeb(input.seatedClientSeeds);
   const hmacKey = await subtle.importKey(
     'raw',
     enc.encode(normalizedServerSeed),
@@ -117,7 +129,7 @@ export async function verifyFairShuffleWeb(
 
   const nextByte = async (): Promise<number> => {
     if (offset >= block.length) {
-      const msg = `${normalizedServerSeed}:${concatenatedClientSeeds}:${input.nonce}:${counter}`;
+      const msg = `${normalizedServerSeed}:${seedString}:${nonce}:${counter}`;
       const sig = await subtle.sign('HMAC', hmacKey, enc.encode(msg));
       block = new Uint8Array(sig);
       counter += 1;
@@ -128,18 +140,56 @@ export async function verifyFairShuffleWeb(
     return b;
   };
 
-  const deck = createOrderedDeckPure();
-  for (let i = deck.length - 1; i >= 1; i--) {
-    const range = i + 1;
-    const limit = 256 - (256 % range);
-    let byte = await nextByte();
-    while (byte >= limit) {
-      byte = await nextByte();
+  return { commitmentMatched, recomputedHash, nextByte };
+}
+
+/**
+ * Browser-safe WebCrypto SHA-256 + HMAC-SHA512 Provably Fair shuffle verifier.
+ * Supports single-deck (52) and multi-deck shoes (e.g. 312 for 6-deck Blackjack).
+ */
+export async function verifyFairShuffleWeb(
+  input: WebVerifyShuffleInput
+): Promise<WebVerifyShuffleResult> {
+  const concatenatedClientSeeds = concatenateClientSeedsWeb(input.seatedClientSeeds);
+  const { commitmentMatched, recomputedHash, nextByte } = await openHmacSha512Session(
+    input.serverSeedHex,
+    input.expectedServerSeedHash,
+    concatenatedClientSeeds,
+    input.nonce
+  );
+
+  const deckCount =
+    input.deckCount ??
+    (input.observedDeck.length > 52 && input.observedDeck.length % 52 === 0
+      ? input.observedDeck.length / 52
+      : 1);
+  const deck = createOrderedDeckPure(deckCount);
+  if (deckCount > 1) {
+    for (let i = deck.length - 1; i >= 1; i--) {
+      const range = i + 1;
+      const limit = 65536 - (65536 % range);
+      let val = ((await nextByte()) << 8) | (await nextByte());
+      while (val >= limit) {
+        val = ((await nextByte()) << 8) | (await nextByte());
+      }
+      const j = val % range;
+      const tmp = deck[i];
+      deck[i] = deck[j];
+      deck[j] = tmp;
     }
-    const j = byte % range;
-    const tmp = deck[i];
-    deck[i] = deck[j];
-    deck[j] = tmp;
+  } else {
+    for (let i = deck.length - 1; i >= 1; i--) {
+      const range = i + 1;
+      const limit = 256 - (256 % range);
+      let byte = await nextByte();
+      while (byte >= limit) {
+        byte = await nextByte();
+      }
+      const j = byte % range;
+      const tmp = deck[i];
+      deck[i] = deck[j];
+      deck[j] = tmp;
+    }
   }
 
   const deckMatched =
@@ -157,4 +207,72 @@ export async function verifyFairShuffleWeb(
     recomputedHash,
     recomputedDeck: deck,
   };
+}
+
+export interface WebVerifyRouletteResult {
+  commitmentMatched: boolean;
+  recomputedHash: string;
+  winningNumber: number;
+  outcomeMatched: boolean | null;
+}
+
+export async function verifyFairRouletteWeb(input: {
+  serverSeedHex: string;
+  expectedServerSeedHash: string;
+  seatedClientSeeds: readonly WebSeatClientSeedInput[];
+  nonce: number;
+  observedNumber?: number;
+}): Promise<WebVerifyRouletteResult> {
+  const concat = concatenateClientSeedsWeb(input.seatedClientSeeds);
+  const { commitmentMatched, recomputedHash, nextByte } = await openHmacSha512Session(
+    input.serverSeedHex,
+    input.expectedServerSeedHash,
+    concat,
+    input.nonce
+  );
+  const limit = 256 - (256 % 37);
+  let b = await nextByte();
+  while (b >= limit) b = await nextByte();
+  const winningNumber = b % 37;
+  return {
+    commitmentMatched,
+    recomputedHash,
+    winningNumber,
+    outcomeMatched: input.observedNumber === undefined ? null : winningNumber === input.observedNumber,
+  };
+}
+
+export interface WebVerifySlotsResult {
+  commitmentMatched: boolean;
+  recomputedHash: string;
+  reels: [SlotSymbol, SlotSymbol, SlotSymbol];
+  outcomeMatched: boolean | null;
+}
+
+export async function verifyFairSlotsWeb(input: {
+  serverSeedHex: string;
+  expectedServerSeedHash: string;
+  clientSeed: string;
+  nonce: number;
+  observedReels?: readonly string[];
+}): Promise<WebVerifySlotsResult> {
+  const { commitmentMatched, recomputedHash, nextByte } = await openHmacSha512Session(
+    input.serverSeedHex,
+    input.expectedServerSeedHash,
+    sanitizeSeedPure(input.clientSeed, ''),
+    input.nonce
+  );
+  const stripLen = NOIR_REEL_STRIP.length;
+  const limit = 256 - (256 % stripLen);
+  const pick = async (): Promise<SlotSymbol> => {
+    let b = await nextByte();
+    while (b >= limit) b = await nextByte();
+    return NOIR_REEL_STRIP[b % stripLen]!;
+  };
+  const reels: [SlotSymbol, SlotSymbol, SlotSymbol] = [await pick(), await pick(), await pick()];
+  const outcomeMatched =
+    input.observedReels && input.observedReels.length === 3
+      ? reels.every((sym, i) => sym === input.observedReels![i])
+      : null;
+  return { commitmentMatched, recomputedHash, reels, outcomeMatched };
 }

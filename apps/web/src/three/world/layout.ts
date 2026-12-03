@@ -1,5 +1,6 @@
 /** Pure world geometry for the 3D hall: placements, collision, picking and grid mapping. */
 import type { Direction8, GameKind, TableSummary } from '@velvet-noir/shared-events';
+import { LOUNGE_SPOT_IDS } from '../../lib/progression';
 
 export interface Point2 {
   x: number;
@@ -39,6 +40,49 @@ export const LOUNGE: readonly LoungeSpot[] = [
   { kind: 'booth', x: -13.4, z: -7.1, yaw: Math.PI / 2 },
 ];
 
+/** Round cocktail tables ringing the front of the jazz stage, two chairs at each. */
+const SHOW_ARC = { radius: 4.4, tableRadius: 3.72, spread: 0.2 } as const;
+export const SHOW_SEATS: ReadonlyArray<Point2 & { yaw: number }> = Array.from({ length: 6 }, (_, i) => {
+  const angle = (i - 2.5) * SHOW_ARC.spread;
+  const p = {
+    x: STAGE.x + Math.sin(angle) * SHOW_ARC.radius,
+    z: STAGE.z + Math.cos(angle) * SHOW_ARC.radius,
+  };
+  return { ...p, yaw: yawToward(p, { x: STAGE.x, z: STAGE.z }) };
+});
+export const SHOW_TABLES: readonly Point2[] = [-1, 0, 1].map((k) => {
+  const angle = k * SHOW_ARC.spread * 2;
+  return {
+    x: STAGE.x + Math.sin(angle) * SHOW_ARC.tableRadius,
+    z: STAGE.z + Math.cos(angle) * SHOW_ARC.tableRadius,
+  };
+});
+
+/** Punto Banco, across the floor from the stage. Players sit on its +z side. */
+export const BACCARAT = { x: 9, z: -8.6, rx: 1.9, rz: 1.05, feltY: 0.94 } as const;
+/** Five chairs along the baccarat table's player side, each turned to the dealer. */
+export const BACCARAT_STOOLS: ReadonlyArray<Point2 & { yaw: number }> = [-2, -1, 0, 1, 2].map((k) => {
+  const angle = k * 0.42;
+  const p = {
+    x: BACCARAT.x + Math.sin(angle) * (BACCARAT.rx + 0.42),
+    z: BACCARAT.z + Math.cos(angle) * (BACCARAT.rz + 0.42),
+  };
+  return { ...p, yaw: yawToward(p, BACCARAT) };
+});
+/** The Noir Dice table, mirroring the roulette wheel on the east side. */
+export const DICE = { x: 7.4, z: 5.6, rx: 1.7, rz: 0.95, feltY: 0.92 } as const;
+/** The Daily Lucky Wheel stands just inside the grand entrance, turned to the runner. */
+export const WHEEL_KIOSK = { x: -4.4, z: 11.2, radius: 0.75, faceYaw: Math.atan2(4.4, -0.7) } as const;
+/** High-Low Crimson Card Station, just inside the east side of the grand entrance. */
+export const HILO = {
+  x: 2.9,
+  z: 12.4,
+  rx: 0.85,
+  rz: 0.6,
+  feltY: 0.94,
+  faceYaw: -Math.PI * 0.18,
+} as const;
+
 /** The Onyx Lounge galleries: one along each side wall, above the artwork. */
 export const MEZZANINE = { wallX: 19.2, depth: 1.7, deckY: 4.3, halfLength: 12.4, railY: 0.92 } as const;
 /** The penthouse's glass roof, over the high-stakes pit. */
@@ -65,6 +109,73 @@ export const BISTRO_STOOLS: readonly Point2[] = LOUNGE.filter((l) => l.kind === 
     { x: l.x + 0.66, z: l.z },
   ]
 );
+
+export type LoungeSeatKind = 'bar' | 'booth' | 'bistro' | 'show';
+
+/** A place to sit that is not a card table: bar stools, booths, bistro chairs, show seats. */
+export interface LoungeSeat extends Point2 {
+  id: string;
+  kind: LoungeSeatKind;
+  /** Camera yaw of someone sitting there. */
+  yaw: number;
+  eyeY: number;
+  /** What a seated guest naturally looks at. */
+  look: Point3;
+}
+
+function boothSeat(spot: LoungeSpot): Point2 {
+  // The banquette is on the booth's local -z side.
+  return { x: spot.x - Math.sin(spot.yaw) * 0.8, z: spot.z - Math.cos(spot.yaw) * 0.8 };
+}
+
+function buildLoungeSeats(): LoungeSeat[] {
+  const seats: LoungeSeat[] = BAR_STOOL_Z.map((dz, i) => {
+    const p = { x: BAR.x - 0.95, z: BAR.z + dz };
+    return {
+      id: `bar-stool-${i}`,
+      kind: 'bar',
+      ...p,
+      yaw: yawToward(p, { x: BAR.x, z: p.z }),
+      eyeY: 1.38,
+      look: { x: BAR.x + 0.6, y: 1.32, z: p.z },
+    };
+  });
+  const booth = (id: string, spot: LoungeSpot): LoungeSeat => {
+    const p = boothSeat(spot);
+    return { id, kind: 'booth', ...p, yaw: yawToward(p, spot), eyeY: 1.16, look: { x: spot.x, y: 0.82, z: spot.z } };
+  };
+  const bistro = LOUNGE.find((l) => l.kind === 'bistro')!;
+  seats.push(booth('lounge-booth-east', LOUNGE[0]));
+  BISTRO_STOOLS.forEach((p, i) =>
+    seats.push({
+      id: `lounge-bistro-${i}`,
+      kind: 'bistro',
+      ...p,
+      yaw: yawToward(p, bistro),
+      eyeY: 1.3,
+      look: { x: bistro.x, y: 0.84, z: bistro.z },
+    })
+  );
+  seats.push(booth('lounge-booth-stage', LOUNGE[2]));
+  SHOW_SEATS.forEach((p, i) =>
+    seats.push({
+      id: `show-seat-${i}`,
+      kind: 'show',
+      x: p.x,
+      z: p.z,
+      yaw: p.yaw,
+      eyeY: 1.3,
+      look: { x: STAGE.x, y: STAGE.height + 1.15, z: STAGE.z + 0.4 },
+    })
+  );
+  return seats;
+}
+
+export const LOUNGE_SEATS: readonly LoungeSeat[] = buildLoungeSeats().filter((seat) =>
+  LOUNGE_SPOT_IDS.includes(seat.id)
+);
+export const loungeSeat = (id: string | null | undefined): LoungeSeat | undefined =>
+  id ? LOUNGE_SEATS.find((s) => s.id === id) : undefined;
 
 /** Yaw (three.js camera convention: 0 looks toward -z) that faces `to` from `from`. */
 export function yawToward(from: Point2, to: Point2): number {
@@ -152,11 +263,14 @@ export interface TablePlacement {
   seats: SeatSpot[];
   dealer: Point2 & { yaw: number };
   pot: Point3;
+  /** The first table of its game, at the designed spot; extras skip shadows. */
+  primary: boolean;
 }
 
 /**
- * Chairs run in turn order around the table. `hero` is turned to the front, facing
- * the dealer, so a seated player always looks straight across the felt.
+ * Chairs run in turn order around the table, seat 0 at the front. Every guest
+ * sees the same chairs in the same place; `hero` only rotates the numbering and is
+ * kept for the 2D table view.
  */
 export function seatAngle(index: number, count: number, arc: number, hero = 0): number {
   if (count <= 1) return 0;
@@ -166,11 +280,11 @@ export function seatAngle(index: number, count: number, arc: number, hero = 0): 
   return relative <= half ? 0 - relative * step : (count - relative) * step;
 }
 
-export function placeTable(table: TableSummary, ordinal = 0, hero = 0): TablePlacement {
+export function placeTable(table: TableSummary, at?: Point2): TablePlacement {
   const gameType = table.gameType as TableGame;
   const shape = TABLE_SHAPES[gameType];
-  const x = shape.anchor.x;
-  const z = shape.anchor.z + ordinal * 6;
+  const x = at?.x ?? shape.anchor.x;
+  const z = at?.z ?? shape.anchor.z;
   const count = gameType === 'roulette' ? 0 : Math.max(1, table.maxSeats);
   const onRing = (angle: number, scale: number): Point2 => ({
     x: x + Math.sin(angle) * shape.rx * scale,
@@ -178,7 +292,8 @@ export function placeTable(table: TableSummary, ordinal = 0, hero = 0): TablePla
   });
 
   const seats = Array.from({ length: count }, (_, seatIndex): SeatSpot => {
-    const angle = seatAngle(seatIndex, count, shape.arc, hero);
+    // Fixed in the world: every player sees each chair where everyone else does.
+    const angle = seatAngle(seatIndex, count, shape.arc);
     const stool = {
       x: x + Math.sin(angle) * (shape.rx + 0.42),
       z: z + Math.cos(angle) * (shape.rz + 0.42),
@@ -209,6 +324,7 @@ export function placeTable(table: TableSummary, ordinal = 0, hero = 0): TablePla
     // The croupier stands off-centre, clear of the number marquee.
     dealer: { x: gameType === 'roulette' ? x + 0.95 : x, z: z - shape.rz - 0.4, yaw: Math.PI },
     pot: { x, y: shape.feltY, z: z + 0.12 },
+    primary: x === shape.anchor.x && z === shape.anchor.z,
   };
 }
 
@@ -217,21 +333,89 @@ export interface HeroSeat {
   seatIndex: number;
 }
 
-export function layoutTables(
-  tables: readonly TableSummary[],
-  hero?: HeroSeat | null
-): TablePlacement[] {
-  const ordinals: Partial<Record<GameKind, number>> = {};
-  const placements: TablePlacement[] = [];
-  for (const table of tables) {
-    if (table.gameType === 'slots') continue;
-    const ordinal = ordinals[table.gameType] ?? 0;
-    ordinals[table.gameType] = ordinal + 1;
-    placements.push(
-      placeTable(table, ordinal, hero?.tableId === table.tableId ? hero.seatIndex : 0)
-    );
+/** A table's footprint, chairs and a walkway included, as a circle. */
+const tableClearance = (game: TableGame) => {
+  const shape = TABLE_SHAPES[game];
+  return Math.max(shape.rx, shape.rz) + (game === 'roulette' ? 1.1 : 1.3);
+};
+
+/** Everything a table may not be dropped onto, beyond the other tables. */
+export function reservedFloor(): Obstacle[] {
+  return [
+    ...staticObstacles(),
+    // The entrance runner and the spawn point.
+    box(-2.4, 2.4, 2.4, HALL.maxZ),
+    // The show seating and the stage apron.
+    box(STAGE.x - STAGE.width / 2 - 0.4, STAGE.x + STAGE.width / 2 + 0.4, HALL.minZ, -5.9),
+    // The elevator lobby and the leaderboard.
+    box(-3, LEADERBOARD.x + 1.4, HALL.minZ, -12.2),
+    // The slot row along the west wall.
+    box(
+      HALL.minX,
+      SLOT_ROW.x + 0.6,
+      SLOT_ROW.startZ - 0.7,
+      SLOT_ROW.startZ + SLOT_ROW.gap * (SLOT_ROW.count - 1) + 0.7
+    ),
+  ];
+}
+
+function clearOf(p: Point2, radius: number, obstacle: Obstacle): boolean {
+  if (obstacle.kind === 'ellipse') {
+    return Math.hypot(p.x - obstacle.x, p.z - obstacle.z) >= radius + Math.max(obstacle.rx, obstacle.rz);
   }
-  return placements;
+  const dx = Math.max(obstacle.minX - p.x, 0, p.x - obstacle.maxX);
+  const dz = Math.max(obstacle.minZ - p.z, 0, p.z - obstacle.maxZ);
+  return Math.hypot(dx, dz) >= radius;
+}
+
+/**
+ * Where the `ordinal`-th extra table of a game stands: the clear spot nearest the
+ * game's own pit that overlaps no other table, zone, wall feature or walkway.
+ */
+export function findTableSpot(
+  game: TableGame,
+  ordinal: number,
+  placed: ReadonlyArray<{ x: number; z: number; gameType: TableGame }>
+): Point2 {
+  const anchor = TABLE_SHAPES[game].anchor;
+  const radius = tableClearance(game);
+  const blocked = reservedFloor();
+  const want = { x: anchor.x, z: anchor.z + Math.min(ordinal, 2) * 3 };
+  let best: Point2 | null = null;
+  let bestScore = Infinity;
+  for (let x = HALL.minX + radius; x <= HALL.maxX - radius; x += 0.5) {
+    for (let z = HALL.minZ + radius; z <= HALL.maxZ - radius; z += 0.5) {
+      const p = { x, z };
+      const score = Math.hypot(x - want.x, z - want.z);
+      if (score >= bestScore) continue;
+      if (!blocked.every((o) => clearOf(p, radius - 0.6, o))) continue;
+      if (!placed.every((t) => Math.hypot(t.x - x, t.z - z) >= radius + tableClearance(t.gameType))) {
+        continue;
+      }
+      best = p;
+      bestScore = score;
+    }
+  }
+  return best ?? want;
+}
+
+/** Lays out every felt table; the first of each game stands at its designed pit. */
+export function layoutTables(tables: readonly TableSummary[]): TablePlacement[] {
+  const ordinals: Partial<Record<GameKind, number>> = {};
+  const felt = tables.filter((t) => t.gameType !== 'slots');
+  const ordinal = felt.map((table) => {
+    const n = ordinals[table.gameType] ?? 0;
+    ordinals[table.gameType] = n + 1;
+    return n;
+  });
+  // Every game's own pit is claimed first, so no extra table lands on one.
+  const placed: Array<TablePlacement | null> = felt.map((table, i) => (ordinal[i] === 0 ? placeTable(table) : null));
+  felt.forEach((table, i) => {
+    if (placed[i]) return;
+    const taken = placed.filter((p): p is TablePlacement => p !== null);
+    placed[i] = placeTable(table, findTableSpot(table.gameType as TableGame, ordinal[i], taken));
+  });
+  return placed as TablePlacement[];
 }
 
 // ---------------- slot machines ----------------
@@ -270,13 +454,35 @@ export type Obstacle =
   | { kind: 'ellipse'; x: number; z: number; rx: number; rz: number }
   | { kind: 'box'; minX: number; maxX: number; minZ: number; maxZ: number };
 
-const box = (minX: number, maxX: number, minZ: number, maxZ: number): Obstacle => ({
-  kind: 'box',
-  minX,
-  maxX,
-  minZ,
-  maxZ,
-});
+function box(minX: number, maxX: number, minZ: number, maxZ: number): Obstacle {
+  return { kind: 'box', minX, maxX, minZ, maxZ };
+}
+
+const round = (x: number, z: number, r: number): Obstacle => ({ kind: 'ellipse', x, z, rx: r, rz: r });
+
+/** Fixed furniture, independent of which tables the house runs. */
+export function staticObstacles(): Obstacle[] {
+  const obstacles: Obstacle[] = [];
+  // Bar counter (front foot rail to the east wall). The stools stand clear of it.
+  obstacles.push(box(BAR.x - 0.62, HALL.maxX + 1, BAR.z - BAR.length / 2, BAR.z + BAR.length / 2));
+  for (const z of BAR_STOOL_Z) obstacles.push(round(BAR.x - 0.95, BAR.z + z, 0.22));
+  obstacles.push(
+    box(STAGE.x - STAGE.width / 2, STAGE.x + STAGE.width / 2, HALL.minZ - 1, STAGE.z + STAGE.depth / 2)
+  );
+  for (const [x, z] of [[-16, -12], [16, -12], [-16, 12], [16, 12]]) obstacles.push(round(x, z, 0.8));
+  for (const spot of LOUNGE) {
+    obstacles.push(round(spot.x, spot.z, spot.kind === 'booth' ? 1.05 : 0.42));
+  }
+  for (const stool of BISTRO_STOOLS) obstacles.push(round(stool.x, stool.z, 0.22));
+  for (const seat of SHOW_SEATS) obstacles.push(round(seat.x, seat.z, 0.22));
+  for (const table of SHOW_TABLES) obstacles.push(round(table.x, table.z, 0.3));
+  for (const rope of ROPE_RUNS) obstacles.push(box(rope.x - 0.06, rope.x + 0.06, rope.z0, rope.z1));
+  obstacles.push({ kind: 'ellipse', x: BACCARAT.x, z: BACCARAT.z, rx: BACCARAT.rx + 0.55, rz: BACCARAT.rz + 0.55 });
+  obstacles.push(box(DICE.x - DICE.rx - 0.2, DICE.x + DICE.rx + 0.2, DICE.z - DICE.rz - 0.2, DICE.z + DICE.rz + 0.2));
+  obstacles.push(round(WHEEL_KIOSK.x, WHEEL_KIOSK.z, WHEEL_KIOSK.radius));
+  obstacles.push(round(HILO.x, HILO.z, 0.95));
+  return obstacles;
+}
 
 export function buildObstacles(
   tables: readonly TablePlacement[],
@@ -289,29 +495,10 @@ export function buildObstacles(
     rx: t.rx + 0.6,
     rz: t.rz + 0.6,
   }));
-  // Bar counter, bartender well and shelves, out to the east wall.
-  obstacles.push(box(BAR.x - 1.25, HALL.maxX + 1, BAR.z - BAR.length / 2, BAR.z + BAR.length / 2));
-  obstacles.push(
-    box(
-      STAGE.x - STAGE.width / 2,
-      STAGE.x + STAGE.width / 2,
-      HALL.minZ - 1,
-      STAGE.z + STAGE.depth / 2
-    )
-  );
   for (const slot of slots) {
     obstacles.push(box(HALL.minX - 1, slot.x + 0.45, slot.z - 0.5, slot.z + 0.5));
   }
-  for (const [x, z] of [[-16, -12], [16, -12], [-16, 12], [16, 12]]) {
-    obstacles.push({ kind: 'ellipse', x, z, rx: 0.8, rz: 0.8 });
-  }
-  for (const spot of LOUNGE) {
-    const r = spot.kind === 'booth' ? 1.05 : 0.8;
-    obstacles.push({ kind: 'ellipse', x: spot.x, z: spot.z, rx: r, rz: r });
-  }
-  for (const rope of ROPE_RUNS) {
-    obstacles.push(box(rope.x - 0.06, rope.x + 0.06, rope.z0, rope.z1));
-  }
+  obstacles.push(...staticObstacles());
   return obstacles;
 }
 
@@ -353,13 +540,35 @@ export function resolveCollision(
     x: clamp(point.x, HALL.minX, HALL.maxX),
     z: clamp(point.z, HALL.minZ, HALL.maxZ),
   };
-  for (const o of obstacles) p = pushOut(p, o, radius);
+  // Repeat until nothing moves, so a point squeezed between neighbouring pieces settles.
+  for (let pass = 0; pass < 6; pass++) {
+    const before = p;
+    for (const o of obstacles) p = pushOut(p, o, radius);
+    if (Math.abs(p.x - before.x) < 1e-9 && Math.abs(p.z - before.z) < 1e-9) break;
+  }
   return { x: clamp(p.x, HALL.minX, HALL.maxX), z: clamp(p.z, HALL.minZ, HALL.maxZ) };
+}
+
+/** True when a walker can stand exactly here. */
+export function isWalkable(point: Point2, obstacles: readonly Obstacle[], radius = PLAYER_RADIUS): boolean {
+  const p = resolveCollision(point, obstacles, radius);
+  return Math.abs(p.x - point.x) < 1e-4 && Math.abs(p.z - point.z) < 1e-4;
 }
 
 // ---------------- interaction targets ----------------
 
-export type TargetKind = 'table' | 'slot' | 'bar' | 'elevator' | 'stage' | 'leaderboard';
+export type TargetKind =
+  | 'table'
+  | 'slot'
+  | 'bar'
+  | 'elevator'
+  | 'stage'
+  | 'leaderboard'
+  | 'lounge'
+  | 'baccarat'
+  | 'dice'
+  | 'hilo'
+  | 'wheel';
 
 export interface InteractionTarget {
   id: string;
@@ -368,11 +577,131 @@ export interface InteractionTarget {
   tableId?: string;
   machineIndex?: number;
   game?: GameKind;
+  /** Lounge, bar or show seat id, for `sitLounge`. */
+  spotId?: string;
+  /** Where to stand when walking up to it, when the front is not its +z side. */
+  approach?: Point2;
   x: number;
   z: number;
   rx: number;
   rz: number;
   height: number;
+}
+
+const LOUNGE_LABEL: Record<LoungeSeatKind, string> = {
+  bar: 'Bar Stool',
+  booth: 'Candlelit Booth',
+  bistro: 'Bistro Table',
+  show: 'Show Seat',
+};
+
+export function loungeTargets(): InteractionTarget[] {
+  return LOUNGE_SEATS.map((seat) => {
+    const r = seat.kind === 'booth' ? 0.5 : 0.32;
+    // Walk up from behind the chair, on the side away from what it faces.
+    const back = seat.kind === 'booth' ? 2.1 : 1.6;
+    return {
+      id: `lounge:${seat.id}`,
+      kind: 'lounge',
+      label: LOUNGE_LABEL[seat.kind],
+      spotId: seat.id,
+      approach: { x: seat.x + Math.sin(seat.yaw) * back, z: seat.z + Math.cos(seat.yaw) * back },
+      x: seat.x,
+      z: seat.z,
+      rx: r,
+      rz: r,
+      height: seat.kind === 'booth' ? 1.15 : 1,
+    };
+  });
+}
+
+export function zoneTargets(): InteractionTarget[] {
+  const kioskFront = { x: Math.sin(WHEEL_KIOSK.faceYaw), z: Math.cos(WHEEL_KIOSK.faceYaw) };
+  const hiloFront = { x: Math.sin(HILO.faceYaw), z: Math.cos(HILO.faceYaw) };
+  return [
+    {
+      id: 'zone:bar',
+      kind: 'bar',
+      label: 'The Velvet Bar',
+      x: BAR.x,
+      z: BAR.z,
+      rx: 1.1,
+      rz: BAR.length / 2,
+      height: 2,
+    },
+    {
+      id: 'zone:elevator',
+      kind: 'elevator',
+      label: 'Room Elevator',
+      x: ELEVATOR.x,
+      z: ELEVATOR.z,
+      rx: 2,
+      rz: 0.6,
+      height: 3.6,
+    },
+    {
+      id: 'zone:leaderboard',
+      kind: 'leaderboard',
+      label: 'High-Rollers Board',
+      x: LEADERBOARD.x,
+      z: LEADERBOARD.z,
+      rx: LEADERBOARD.width / 2,
+      rz: 0.3,
+      height: 2.8,
+    },
+    {
+      id: 'zone:stage',
+      kind: 'stage',
+      label: 'Jazz Show',
+      x: STAGE.x,
+      z: STAGE.z,
+      rx: STAGE.width / 2,
+      rz: STAGE.depth / 2,
+      height: 2,
+    },
+    {
+      id: 'zone:baccarat',
+      kind: 'baccarat',
+      label: 'Punto Banco',
+      x: BACCARAT.x,
+      z: BACCARAT.z,
+      rx: BACCARAT.rx + 0.25,
+      rz: BACCARAT.rz + 0.25,
+      height: 1.3,
+    },
+    {
+      id: 'zone:dice',
+      kind: 'dice',
+      label: 'Noir Dice',
+      x: DICE.x,
+      z: DICE.z,
+      rx: DICE.rx + 0.2,
+      rz: DICE.rz + 0.2,
+      height: 1.3,
+    },
+    {
+      id: 'zone:wheel',
+      kind: 'wheel',
+      label: 'Daily Lucky Wheel',
+      approach: { x: WHEEL_KIOSK.x + kioskFront.x * 2.4, z: WHEEL_KIOSK.z + kioskFront.z * 2.4 },
+      x: WHEEL_KIOSK.x,
+      z: WHEEL_KIOSK.z,
+      rx: 0.7,
+      rz: 0.7,
+      height: 2.7,
+    },
+    {
+      id: 'zone:hilo',
+      kind: 'hilo',
+      label: 'Crimson Hi-Lo',
+      approach: { x: HILO.x + hiloFront.x * 2.35, z: HILO.z + hiloFront.z * 2.35 },
+      x: HILO.x,
+      z: HILO.z,
+      rx: 0.85,
+      rz: 0.85,
+      height: 1.85,
+    },
+  ];
 }
 
 export function buildTargets(
@@ -408,46 +737,8 @@ export function buildTargets(
         height: 2.2,
       })
     ),
-    {
-      id: 'zone:bar',
-      kind: 'bar',
-      label: 'The Velvet Bar',
-      x: BAR.x,
-      z: BAR.z,
-      rx: 1.1,
-      rz: BAR.length / 2,
-      height: 2,
-    },
-    {
-      id: 'zone:elevator',
-      kind: 'elevator',
-      label: 'Room Elevator',
-      x: ELEVATOR.x,
-      z: ELEVATOR.z,
-      rx: 2,
-      rz: 0.6,
-      height: 3.6,
-    },
-    {
-      id: 'zone:leaderboard',
-      kind: 'leaderboard',
-      label: 'High-Rollers Board',
-      x: LEADERBOARD.x,
-      z: LEADERBOARD.z,
-      rx: LEADERBOARD.width / 2,
-      rz: 0.3,
-      height: 2.8,
-    },
-    {
-      id: 'zone:stage',
-      kind: 'stage',
-      label: 'Jazz Lounge',
-      x: STAGE.x,
-      z: STAGE.z,
-      rx: STAGE.width / 2,
-      rz: STAGE.depth / 2,
-      height: 2,
-    },
+    ...zoneTargets(),
+    ...loungeTargets(),
   ];
 }
 
@@ -485,11 +776,14 @@ export function rayHit(
   return hits.length ? Math.min(...hits) : null;
 }
 
+/** Beyond this, a click walks nowhere: the player has to come closer first. */
+export const PICK_RANGE = 14;
+
 export function pickTarget(
   origin: Point3,
   dir: Point3,
   targets: readonly InteractionTarget[],
-  maxDistance = 16
+  maxDistance = PICK_RANGE
 ): InteractionTarget | null {
   let best: InteractionTarget | null = null;
   let bestT = maxDistance;
@@ -543,7 +837,19 @@ export function targetPrompt(target: InteractionTarget): string {
     case 'elevator':
       return 'Click or Press E to Ride — Room Elevator';
     case 'stage':
-      return 'Click or Press E for Music — Jazz Lounge';
+      return 'Click or Press E to Watch & Tip Jazz Show';
+    case 'lounge':
+      return target.spotId?.startsWith('show-seat')
+        ? 'Click or Press E to Watch Show — Front-Row Seat'
+        : `Click or Press E to Sit — ${target.label}`;
+    case 'baccarat':
+      return 'Click or Press E to Play — Punto Banco Baccarat';
+    case 'dice':
+      return 'Click or Press E to Roll — Noir Dice';
+    case 'hilo':
+      return 'Click or Press E to Play — Crimson Hi-Lo';
+    case 'wheel':
+      return 'Click or Press E to Spin — Daily Lucky Wheel';
   }
 }
 

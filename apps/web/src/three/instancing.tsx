@@ -88,11 +88,14 @@ export function Instances({
 export function InstancedModel({
   assetId,
   positions,
+  rotationsY,
 }: {
   assetId: CasinoAssetId;
   positions: readonly Vec3[];
+  /** Turn of each instance about y, matched to `positions` by index. */
+  rotationsY?: readonly number[];
 }) {
-  const { scene } = useGLTF(CASINO_ASSET_MANIFEST[assetId].url);
+  const { scene } = useGLTF(CASINO_ASSET_MANIFEST[assetId].url, false, false);
   const parts = useMemo(() => {
     scene.updateMatrixWorld(true);
     const found: THREE.Mesh[] = [];
@@ -101,15 +104,17 @@ export function InstancedModel({
     });
     return found;
   }, [scene]);
-  const items = useMemo(
-    () =>
-      parts.map((part) =>
-        positions.map((p) => ({
-          matrix: new THREE.Matrix4().makeTranslation(p[0], p[1], p[2]).multiply(part.matrixWorld),
-        }))
-      ),
-    [parts, positions]
-  );
+  const items = useMemo(() => {
+    const turn = new THREE.Matrix4();
+    return parts.map((part) =>
+      positions.map((p, i) => ({
+        matrix: new THREE.Matrix4()
+          .makeTranslation(p[0], p[1], p[2])
+          .multiply(turn.makeRotationY(rotationsY?.[i] ?? 0))
+          .multiply(part.matrixWorld),
+      }))
+    );
+  }, [parts, positions, rotationsY]);
   return (
     <group>
       {parts.map((part, i) => (

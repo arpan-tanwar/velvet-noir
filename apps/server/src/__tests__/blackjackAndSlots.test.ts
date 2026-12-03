@@ -39,6 +39,35 @@ describe('Blackjack table controller', () => {
   /** Closed loop incl. the house: player chips + house net winnings never changes. */
   const total = async () => (await h.totalChips(['p1', 'p2'], t)) + t.houseNetChips;
 
+  it('publishes each round\'s shoe hash before client seeds are accepted and reveals against it', async () => {
+    h.tableManager.spectate('spec', { tableId: BJ, active: true }, 'PUBLIC-1');
+    const sealed = h.broadcaster.lastForPlayer('spec', 'seed_commitment')!;
+    expect(sealed.handId).toContain('-next:');
+    expect(t.snapshotFor('spec').nextServerSeedHash).toBe(sealed.serverSeedHash);
+    expect(t.snapshotFor('spec').nextNonce).toBe(sealed.nonce);
+
+    await h.sit('p1', 'blackjack', 0, 1_000);
+    expect(t.placeBet('p1', { tableId: BJ, handId: '', amount: 100 }).ok).toBe(true);
+    expect(t.deal('p1', { tableId: BJ, clientSeed: 'mine\r\nsecond line' }).ok).toBe(true);
+    const handId = t.currentHandId();
+    expect(t.state.nonce).toBe(sealed.nonce);
+    expect(t.state.serverSeedHash).toBe(sealed.serverSeedHash);
+    // The round consumed the sealed seed; the next one is published at once.
+    const next = h.broadcaster.ofEvent('seed_commitment').filter((c) => c.handId.includes('-next:')).at(-1)!;
+    expect(next.nonce).toBe(sealed.nonce + 1);
+    expect(next.serverSeedHash).not.toBe(sealed.serverSeedHash);
+
+    for (let i = 0; i < 6 && t.state.phase !== 'SETTLEMENT'; i++) {
+      if (t.state.phase === 'INSURANCE') t.action('p1', { tableId: BJ, handId, action: 'BJ_DECLINE_INSURANCE' });
+      else if (t.state.phase === 'PLAYER_TURN') t.action('p1', { tableId: BJ, handId, action: 'BJ_STAND' });
+    }
+    const reveal = h.broadcaster.ofEvent('seed_reveal').filter((r) => r.handId === handId)[0]!;
+    expect(hashServerSeed(reveal.serverSeed)).toBe(sealed.serverSeedHash);
+    expect(reveal.seatClientSeeds).toEqual([{ seatIndex: 0, playerId: 'p1', clientSeed: 'mine second line' }]);
+    const replay = provablyFairShuffleShoe(reveal.serverSeed, reveal.seatClientSeeds!, reveal.nonce, 6);
+    expect(replay.deck.map((c) => [c.rank, c.suit])).toEqual(reveal.deckOrder.map(fromCardView).map((c) => [c.rank, c.suit]));
+  });
+
   it('masks the dealer hole card and commits/reveals a verifiable per-round shoe seed', async () => {
     await h.sit('p1', 'blackjack', 0, 1_000);
     h.tableManager.spectate('spec', { tableId: BJ, active: true }, 'PUBLIC-1');

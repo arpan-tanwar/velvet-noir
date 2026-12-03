@@ -57,7 +57,7 @@ describe("Texas Hold'em table controller", () => {
     await h.sit('p2', 'poker', 1, 1_000);
     const before = await h.totalChips(['p1', 'p2'], t);
     t.deal('p1', { tableId: TABLE });
-    const commitment = h.broadcaster.lastForPlayer('p1', 'seed_commitment')!;
+    const commitment = h.broadcaster.ofEvent('seed_commitment').filter((c) => !c.handId.includes('-next:')).at(-1)!;
 
     expect(act('p1', 'CALL').ok).toBe(true);
     expect(act('p2', 'CHECK').ok).toBe(true);

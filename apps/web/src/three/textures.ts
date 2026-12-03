@@ -35,10 +35,65 @@ function draw(
 
 const cardCache = new Map<string, THREE.CanvasTexture>();
 
-export type CardBackSkin = 'house' | 'apex-crown';
+export type CardBackSkin = 'house' | 'apex-crown' | 'red-velvet' | 'gilded-noir';
 
-export const cardBackSkin = (deck: string | undefined): CardBackSkin =>
-  deck === 'apex-crown-deck' ? 'apex-crown' : 'house';
+export function cardBackSkin(deck: string | undefined): CardBackSkin {
+  if (deck === 'apex-crown-deck') return 'apex-crown';
+  if (deck === 'red-velvet-deck') return 'red-velvet';
+  if (deck === 'gilded-noir-deck') return 'gilded-noir';
+  return 'house';
+}
+
+function paintVelvetBack(ctx: CanvasRenderingContext2D): void {
+  const g = ctx.createRadialGradient(90, 130, 12, 90, 130, 140);
+  g.addColorStop(0, '#9e192c');
+  g.addColorStop(1, '#4d0814');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 180, 260);
+  ctx.strokeStyle = '#e8c66a';
+  ctx.lineWidth = 5;
+  ctx.strokeRect(10, 10, 160, 240);
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(18, 18, 144, 224);
+  ctx.fillStyle = '#e8c66a';
+  ctx.beginPath();
+  ctx.moveTo(90, 74);
+  ctx.lineTo(124, 130);
+  ctx.lineTo(90, 186);
+  ctx.lineTo(56, 130);
+  ctx.closePath();
+  ctx.stroke();
+  ctx.font = `36px ${SERIF}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('VN', 90, 132);
+}
+
+function paintGildedBack(ctx: CanvasRenderingContext2D): void {
+  ctx.fillStyle = '#0c0c11';
+  ctx.fillRect(0, 0, 180, 260);
+  ctx.strokeStyle = '#f0d27a';
+  ctx.lineWidth = 8;
+  ctx.strokeRect(8, 8, 164, 244);
+  ctx.lineWidth = 1.5;
+  for (let r = 24; r <= 76; r += 13) {
+    ctx.beginPath();
+    ctx.arc(90, 130, r, 0, Math.PI * 2);
+    ctx.stroke();
+  }
+  for (let i = 0; i < 16; i++) {
+    const a = (i / 16) * Math.PI * 2;
+    ctx.beginPath();
+    ctx.moveTo(90 + Math.cos(a) * 18, 130 + Math.sin(a) * 18);
+    ctx.lineTo(90 + Math.cos(a) * 82, 130 + Math.sin(a) * 82);
+    ctx.stroke();
+  }
+  ctx.fillStyle = '#f0d27a';
+  ctx.font = `18px ${SERIF}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('GILDED NOIR', 90, 218, 130);
+}
 
 /** The Crown Noir back: gold filigree on crimson, a crown over the monogram. */
 function paintCrownBack(ctx: CanvasRenderingContext2D): void {
@@ -91,62 +146,382 @@ function paintCrownBack(ctx: CanvasRenderingContext2D): void {
   }
 }
 
+/**
+ * The house back: a white paper margin round a midnight field of fine gold
+ * lattice, a double rule, corner fans and a crimson VN medallion.
+ */
+function paintHouseBack(ctx: CanvasRenderingContext2D) {
+  ctx.fillStyle = '#f4efe4';
+  ctx.fillRect(0, 0, 180, 260);
+  const x0 = 12;
+  const y0 = 12;
+  const w = 156;
+  const h = 236;
+  ctx.fillStyle = '#141626';
+  ctx.fillRect(x0, y0, w, h);
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x0 + 6, y0 + 6, w - 12, h - 12);
+  ctx.clip();
+  ctx.strokeStyle = 'rgba(212,175,55,0.55)';
+  ctx.lineWidth = 1.2;
+  for (let i = -300; i < 300; i += 13) {
+    ctx.beginPath();
+    ctx.moveTo(x0 + i, y0);
+    ctx.lineTo(x0 + i + h, y0 + h);
+    ctx.moveTo(x0 + w - i, y0);
+    ctx.lineTo(x0 + w - i - h, y0 + h);
+    ctx.stroke();
+  }
+  // A dot at every crossing.
+  ctx.fillStyle = 'rgba(232,196,90,0.85)';
+  for (let yy = y0; yy < y0 + h + 13; yy += 13) {
+    for (let xx = x0 + ((yy - y0) / 13) % 2 * 6.5; xx < x0 + w + 13; xx += 13) {
+      ctx.beginPath();
+      ctx.arc(xx, yy, 1.1, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+  ctx.strokeStyle = GOLD;
+  ctx.lineWidth = 3;
+  ctx.strokeRect(x0 + 3, y0 + 3, w - 6, h - 6);
+  ctx.lineWidth = 1;
+  ctx.strokeRect(x0 + 8, y0 + 8, w - 16, h - 16);
+  // Art-deco fans in the corners.
+  for (const [cx, cy, a] of [
+    [x0 + 8, y0 + 8, 0],
+    [x0 + w - 8, y0 + 8, Math.PI / 2],
+    [x0 + w - 8, y0 + h - 8, Math.PI],
+    [x0 + 8, y0 + h - 8, -Math.PI / 2],
+  ] as const) {
+    ctx.fillStyle = '#141626';
+    ctx.beginPath();
+    ctx.moveTo(cx, cy);
+    ctx.arc(cx, cy, 26, a, a + Math.PI / 2);
+    ctx.fill();
+    ctx.strokeStyle = GOLD;
+    for (const r of [10, 17, 24]) {
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, a, a + Math.PI / 2);
+      ctx.stroke();
+    }
+  }
+  // Medallion.
+  ctx.fillStyle = '#141626';
+  ctx.beginPath();
+  ctx.ellipse(90, 130, 40, 48, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = GOLD;
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+  ctx.fillStyle = '#9e1a22';
+  ctx.beginPath();
+  ctx.ellipse(90, 130, 32, 40, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = GOLD;
+  ctx.font = `34px ${SERIF}`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('VN', 90, 132);
+}
+
+/** Normalized pip coordinates [xFrac, yFrac, inverted] inside the 512x768 inner card box. */
+const PIP_LAYOUTS: Readonly<Record<number, ReadonlyArray<readonly [number, number, boolean?]>>> = {
+  2: [[0.5, 0.22], [0.5, 0.78, true]],
+  3: [[0.5, 0.2], [0.5, 0.5], [0.5, 0.8, true]],
+  4: [[0.32, 0.22], [0.68, 0.22], [0.32, 0.78, true], [0.68, 0.78, true]],
+  5: [[0.32, 0.22], [0.68, 0.22], [0.5, 0.5], [0.32, 0.78, true], [0.68, 0.78, true]],
+  6: [
+    [0.32, 0.2], [0.68, 0.2],
+    [0.32, 0.5], [0.68, 0.5],
+    [0.32, 0.8, true], [0.68, 0.8, true],
+  ],
+  7: [
+    [0.32, 0.2], [0.68, 0.2],
+    [0.5, 0.35],
+    [0.32, 0.5], [0.68, 0.5],
+    [0.32, 0.8, true], [0.68, 0.8, true],
+  ],
+  8: [
+    [0.32, 0.2], [0.68, 0.2],
+    [0.5, 0.35],
+    [0.32, 0.5], [0.68, 0.5],
+    [0.5, 0.65, true],
+    [0.32, 0.8, true], [0.68, 0.8, true],
+  ],
+  9: [
+    [0.32, 0.19], [0.68, 0.19],
+    [0.32, 0.39], [0.68, 0.39],
+    [0.5, 0.5],
+    [0.32, 0.61, true], [0.68, 0.61, true],
+    [0.32, 0.81, true], [0.68, 0.81, true],
+  ],
+  10: [
+    [0.32, 0.19], [0.68, 0.19],
+    [0.5, 0.29],
+    [0.32, 0.39], [0.68, 0.39],
+    [0.32, 0.61, true], [0.68, 0.61, true],
+    [0.5, 0.71, true],
+    [0.32, 0.81, true], [0.68, 0.81, true],
+  ],
+};
+
+function paintCourtArt(
+  ctx: CanvasRenderingContext2D,
+  rank: number,
+  suit: CardView['suit'],
+  ink: string
+) {
+  const glyph = SUIT_GLYPH[suit];
+  // Art Deco double court box
+  ctx.save();
+  ctx.strokeStyle = '#b9963b';
+  ctx.lineWidth = 3;
+  ctx.strokeRect(104, 134, 304, 500);
+  ctx.fillStyle = 'rgba(212, 175, 55, 0.07)';
+  ctx.fillRect(108, 138, 296, 492);
+  ctx.strokeStyle = 'rgba(185, 150, 59, 0.45)';
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(114, 144, 284, 480);
+
+  // Diagonal noir court sash
+  ctx.strokeStyle = 'rgba(185, 150, 59, 0.28)';
+  ctx.beginPath();
+  ctx.moveTo(114, 624);
+  ctx.lineTo(398, 144);
+  ctx.stroke();
+
+  // Mirror halves (top + bottom inverted)
+  for (const flip of [false, true]) {
+    ctx.save();
+    if (flip) {
+      ctx.translate(512, 768);
+      ctx.rotate(Math.PI);
+    }
+    // Stylized Noir silhouette bust + collar
+    ctx.fillStyle = ink;
+    ctx.beginPath();
+    ctx.moveTo(192, 384);
+    ctx.lineTo(208, 308);
+    ctx.quadraticCurveTo(256, 286, 304, 308);
+    ctx.lineTo(320, 384);
+    ctx.closePath();
+    ctx.fill();
+
+    // Gold Deco lapel / collar trim
+    ctx.strokeStyle = '#d4af37';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(222, 314);
+    ctx.lineTo(256, 366);
+    ctx.lineTo(290, 314);
+    ctx.stroke();
+
+    // Head silhouette
+    ctx.fillStyle = '#eadec9';
+    ctx.beginPath();
+    ctx.arc(256, 266, 30, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2.5;
+    ctx.stroke();
+
+    // Rank headgear: 13=King Crown, 12=Queen Tiara, 11=Jack Noir Fedora
+    ctx.fillStyle = rank === 11 ? '#17171f' : '#d4af37';
+    ctx.strokeStyle = ink;
+    ctx.lineWidth = 2;
+    if (rank === 13) {
+      ctx.beginPath();
+      ctx.moveTo(224, 246);
+      ctx.lineTo(228, 212);
+      ctx.lineTo(243, 232);
+      ctx.lineTo(256, 204);
+      ctx.lineTo(269, 232);
+      ctx.lineTo(284, 212);
+      ctx.lineTo(288, 246);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+    } else if (rank === 12) {
+      ctx.beginPath();
+      ctx.moveTo(228, 246);
+      ctx.quadraticCurveTo(256, 204, 284, 246);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = ink;
+      ctx.font = '20px serif';
+      ctx.textAlign = 'center';
+      ctx.fillText(glyph, 256, 234);
+    } else {
+      // Noir detective fedora for the Jack
+      ctx.beginPath();
+      ctx.ellipse(256, 242, 46, 8, -0.08, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(232, 240);
+      ctx.lineTo(240, 212);
+      ctx.lineTo(272, 212);
+      ctx.lineTo(280, 240);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Suit emblem held at shoulder
+    ctx.fillStyle = ink;
+    ctx.font = '46px serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(glyph, 344, 250);
+    ctx.restore();
+  }
+  ctx.restore();
+}
+
 export function cardTexture(card: CardView, skin: CardBackSkin = 'house'): THREE.CanvasTexture {
   const key = card.faceUp ? `${card.rank}:${card.suit}` : `back:${skin}`;
   let texture = cardCache.get(key);
   if (texture) return texture;
-  texture = draw(180, 260, (ctx) => {
-    if (!card.faceUp && skin === 'apex-crown') {
-      paintCrownBack(ctx);
+  texture = draw(512, 768, (ctx) => {
+    if (!card.faceUp) {
+      ctx.save();
+      ctx.scale(512 / 180, 768 / 260);
+      if (skin === 'apex-crown') paintCrownBack(ctx);
+      else if (skin === 'red-velvet') paintVelvetBack(ctx);
+      else if (skin === 'gilded-noir') paintGildedBack(ctx);
+      else paintHouseBack(ctx);
+      ctx.restore();
       return;
     }
-    if (!card.faceUp) {
-      ctx.fillStyle = '#12131a';
-      ctx.fillRect(0, 0, 180, 260);
-      ctx.strokeStyle = GOLD;
-      ctx.lineWidth = 8;
-      ctx.strokeRect(10, 10, 160, 240);
-      ctx.lineWidth = 2;
-      for (let i = -260; i < 260; i += 26) {
-        ctx.beginPath();
-        ctx.moveTo(18 + i, 18);
-        ctx.lineTo(18 + i + 224, 242);
-        ctx.moveTo(162 - i, 18);
-        ctx.lineTo(162 - i - 224, 242);
-        ctx.stroke();
+
+    // Warm ivory linen stock
+    ctx.fillStyle = '#f5f0e5';
+    ctx.fillRect(0, 0, 512, 768);
+    // Subtle cross-hatch linen grain
+    ctx.fillStyle = 'rgba(130, 114, 88, 0.045)';
+    for (let y = 0; y < 768; y += 6) ctx.fillRect(0, y, 512, 1);
+    for (let x = 0; x < 512; x += 6) ctx.fillRect(x, 0, 1, 768);
+
+    // Outer gilt hairline frame
+    ctx.strokeStyle = '#c4a654';
+    ctx.lineWidth = 6;
+    ctx.strokeRect(14, 14, 484, 740);
+    ctx.strokeStyle = 'rgba(196, 166, 84, 0.45)';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(24, 24, 464, 720);
+
+    const ink = isRedSuit(card.suit) ? '#b81d18' : '#14141b';
+    const label = rankLabel(card.rank);
+    const glyph = SUIT_GLYPH[card.suit];
+
+    // Top-left and bottom-right corner indices (readable at chair distance & close-up)
+    const drawCorner = (invert: boolean) => {
+      ctx.save();
+      if (invert) {
+        ctx.translate(512, 768);
+        ctx.rotate(Math.PI);
       }
-      ctx.fillStyle = '#12131a';
-      ctx.fillRect(0, 0, 14, 260);
-      ctx.fillRect(166, 0, 14, 260);
-      ctx.fillStyle = '#b3201a';
-      ctx.beginPath();
-      ctx.arc(90, 130, 34, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = GOLD;
-      ctx.font = `36px ${SERIF}`;
+      ctx.fillStyle = ink;
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('VN', 90, 132);
-      return;
-    }
-    ctx.fillStyle = '#f6f2e8';
-    ctx.fillRect(0, 0, 180, 260);
-    ctx.strokeStyle = '#b9a45c';
-    ctx.lineWidth = 4;
-    ctx.strokeRect(4, 4, 172, 252);
-    ctx.fillStyle = isRedSuit(card.suit) ? '#c2201b' : '#101014';
+      ctx.font = `bold ${label.length > 1 ? 74 : 84}px ${SERIF}`;
+      ctx.fillText(label, 62, 82);
+      ctx.font = '62px serif';
+      ctx.fillText(glyph, 62, 146);
+      ctx.restore();
+    };
+    drawCorner(false);
+    drawCorner(true);
+
+    // Center artwork: Ace medallion, Court portrait, or symmetric pip layout
+    ctx.fillStyle = ink;
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    // Oversized indices so a rank reads from the chair.
-    ctx.font = `bold 76px ${SERIF}`;
-    ctx.fillText(rankLabel(card.rank), 54, 52);
-    ctx.font = '56px serif';
-    ctx.fillText(SUIT_GLYPH[card.suit], 54, 112);
-    ctx.font = '124px serif';
-    ctx.fillText(SUIT_GLYPH[card.suit], 106, 190);
+    if (card.rank === 14) {
+      if (card.suit === 'spades') {
+        ctx.strokeStyle = '#c4a654';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.arc(256, 384, 118, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(256, 384, 102, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.font = '210px serif';
+      ctx.fillText(glyph, 256, 392);
+    } else if (card.rank >= 11) {
+      paintCourtArt(ctx, card.rank, card.suit, ink);
+    } else {
+      const pips = PIP_LAYOUTS[card.rank] ?? [[0.5, 0.5]];
+      ctx.font = card.rank >= 9 ? '82px serif' : '94px serif';
+      for (const [fx, fy, inv] of pips) {
+        const px = 112 + fx * 288;
+        const py = 100 + fy * 568;
+        ctx.save();
+        ctx.translate(px, py);
+        if (inv) ctx.rotate(Math.PI);
+        ctx.fillText(glyph, 0, 0);
+        ctx.restore();
+      }
+    }
   });
   cardCache.set(key, texture);
   return texture;
+}
+
+const labelCache = new Map<string, Label>();
+const MAX_LABEL_CACHE = 72;
+
+export function labelTextureCached(
+  lines: readonly LabelLine[],
+  options: { background?: string; border?: string } = {}
+): Label {
+  const key = JSON.stringify([lines, options]);
+  const hit = labelCache.get(key);
+  if (hit) {
+    labelCache.delete(key);
+    labelCache.set(key, hit);
+    return hit;
+  }
+  const built = labelTexture(lines, options);
+  labelCache.set(key, built);
+  if (labelCache.size > MAX_LABEL_CACHE) {
+    const oldest = labelCache.keys().next().value;
+    if (oldest !== undefined) {
+      const old = labelCache.get(oldest);
+      labelCache.delete(oldest);
+      old?.texture.dispose();
+    }
+  }
+  return built;
+}
+
+let cachedFeltNormal: THREE.CanvasTexture | null = null;
+/** Subtle woven wool felt normal map for realistic overhead lamp grazing highlights. */
+export function feltNormalTexture(): THREE.CanvasTexture {
+  if (cachedFeltNormal) return cachedFeltNormal;
+  const tex = draw(128, 128, (ctx) => {
+    ctx.fillStyle = 'rgb(128,128,255)';
+    ctx.fillRect(0, 0, 128, 128);
+    for (let y = 0; y < 128; y += 2) {
+      for (let x = 0; x < 128; x += 2) {
+        const alt = ((x + y) >> 1) & 1;
+        const nx = alt ? 142 : 114;
+        const ny = (x & 2) ? 140 : 116;
+        ctx.fillStyle = `rgb(${nx},${ny},248)`;
+        ctx.fillRect(x, y, 2, 2);
+      }
+    }
+  });
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(14, 14);
+  cachedFeltNormal = tex;
+  return tex;
 }
 
 export interface LabelLine {
@@ -170,21 +545,27 @@ export function labelTexture(
   const width = 384;
   const heights = lines.map((l) => (l.size ?? 32) * 1.3);
   const height = Math.ceil(heights.reduce((a, b) => a + b, 0)) + 20;
-  const texture = draw(width, height, (ctx) => {
+  // Painted at twice the layout size, in heavier weights with a dark halo, so the
+  // plates stay crisp and readable from across the floor.
+  const S = 2;
+  const texture = draw(width * S, height * S, (ctx) => {
+    ctx.scale(S, S);
     // Obsidian glass with a gold hairline, matching the HUD.
     ctx.beginPath();
     if (ctx.roundRect) ctx.roundRect(2, 2, width - 4, height - 4, 16);
     else ctx.rect(2, 2, width - 4, height - 4);
-    ctx.fillStyle = options.background ?? 'rgba(10,10,15,0.8)';
+    ctx.fillStyle = options.background ?? 'rgba(8,8,12,0.88)';
     ctx.fill();
-    ctx.strokeStyle = options.border ?? 'rgba(212,175,55,0.55)';
+    ctx.strokeStyle = options.border ?? 'rgba(212,175,55,0.7)';
     ctx.lineWidth = options.border ? 6 : 3;
     ctx.stroke();
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
+    ctx.shadowColor = 'rgba(0,0,0,0.95)';
+    ctx.shadowBlur = 5;
     let y = 10;
     lines.forEach((line, i) => {
-      ctx.font = `${line.size ?? 32}px ${line.serif ? SERIF : SANS}`;
+      ctx.font = `${line.serif ? 600 : 600} ${line.size ?? 32}px ${line.serif ? SERIF : SANS}`;
       ctx.fillStyle = line.color ?? '#f4f0ea';
       ctx.fillText(line.text, width / 2, y + heights[i] / 2, width - 18);
       y += heights[i];
@@ -197,13 +578,21 @@ export function signTexture(text: string, color: string): THREE.CanvasTexture {
   return draw(1024, 160, (ctx) => {
     ctx.textAlign = 'center';
     ctx.textBaseline = 'middle';
-    ctx.font = `84px ${SERIF}`;
+    ctx.font = `600 88px ${SERIF}`;
+    // A soft neon halo behind, then crisp letters with a dark keyline so the bloom
+    // never melts them together.
     ctx.shadowColor = color;
-    ctx.shadowBlur = 28;
+    ctx.shadowBlur = 30;
     ctx.fillStyle = color;
+    ctx.globalAlpha = 0.55;
     ctx.fillText(text, 512, 82, 990);
+    ctx.globalAlpha = 1;
     ctx.shadowBlur = 0;
-    ctx.fillStyle = 'rgba(255,250,235,0.85)';
+    ctx.lineJoin = 'round';
+    ctx.lineWidth = 7;
+    ctx.strokeStyle = 'rgba(12,8,6,0.9)';
+    ctx.strokeText(text, 512, 82, 990);
+    ctx.fillStyle = '#f3dfa6';
     ctx.fillText(text, 512, 82, 990);
   });
 }
@@ -775,32 +1164,63 @@ export function marqueeBoardTexture(
 
 // ---------------- leaderboard board ----------------
 
-export const leaderboardTexture = once(() =>
-  draw(512, 640, (ctx) => {
-    ctx.fillStyle = '#0c0b12';
-    ctx.fillRect(0, 0, 512, 640);
-    ctx.strokeStyle = GOLD;
-    ctx.lineWidth = 8;
-    ctx.strokeRect(10, 10, 492, 620);
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillStyle = '#f3dfa2';
-    ctx.font = `68px ${SERIF}`;
-    ctx.fillText('HIGH ROLLERS', 256, 84, 460);
-    ctx.font = '60px serif';
-    ctx.fillText('♛', 256, 164);
-    for (let i = 0; i < 5; i++) {
-      const y = 250 + i * 68;
-      ctx.fillStyle = i === 0 ? '#f3dfa2' : 'rgba(244,240,234,0.7)';
-      ctx.font = `40px ${SERIF}`;
-      ctx.fillText(String(i + 1), 74, y);
-      ctx.fillRect(120, y - 6, 220 - i * 18, 12);
-      ctx.fillRect(390, y - 6, 60, 12);
-    }
-    ctx.fillStyle = '#a49e94';
+export interface LeaderboardEntryTex {
+  rank: number;
+  displayName: string;
+  bankroll: number;
+  xpLevel: number;
+}
+
+export function paintLeaderboard(
+  ctx: CanvasRenderingContext2D,
+  entries?: readonly LeaderboardEntryTex[]
+): void {
+  ctx.fillStyle = '#0c0b12';
+  ctx.fillRect(0, 0, 512, 640);
+  ctx.strokeStyle = GOLD;
+  ctx.lineWidth = 8;
+  ctx.strokeRect(10, 10, 492, 620);
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#f3dfa2';
+  ctx.font = `68px ${SERIF}`;
+  ctx.fillText('HIGH ROLLERS', 256, 84, 460);
+  ctx.font = '56px serif';
+  ctx.fillText('♛', 256, 156);
+
+  const rows: LeaderboardEntryTex[] =
+    entries && entries.length > 0
+      ? entries.slice(0, 5)
+      : [
+          { rank: 1, displayName: 'Dutch Malone', bankroll: 84500, xpLevel: 14 },
+          { rank: 2, displayName: 'Vesper Lynd', bankroll: 62000, xpLevel: 11 },
+          { rank: 3, displayName: 'Marlowe Vance', bankroll: 41200, xpLevel: 9 },
+          { rank: 4, displayName: 'Sloane Mercer', bankroll: 28900, xpLevel: 7 },
+          { rank: 5, displayName: 'The Broker', bankroll: 19500, xpLevel: 5 },
+        ];
+
+  rows.forEach((row, i) => {
+    const y = 248 + i * 68;
+    ctx.fillStyle = i === 0 ? '#f3dfa2' : 'rgba(244,240,234,0.85)';
+    ctx.textAlign = 'left';
+    ctx.font = `36px ${SERIF}`;
+    ctx.fillText(`${row.rank}.`, 48, y);
     ctx.font = `30px ${SANS}`;
-    ctx.fillText('Press E to read', 256, 594);
-  })
+    ctx.fillText(row.displayName, 98, y, 220);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = GOLD;
+    ctx.font = `28px ${SANS}`;
+    ctx.fillText(row.bankroll.toLocaleString(), 464, y, 140);
+  });
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#a49e94';
+  ctx.font = `28px ${SANS}`;
+  ctx.fillText('Press E for Full Board', 256, 594);
+}
+
+export const leaderboardTexture = once(() =>
+  draw(512, 640, (ctx) => paintLeaderboard(ctx))
 );
 
 // ---------------- penthouse ----------------
@@ -866,3 +1286,250 @@ export const rainTexture = once(() => {
     })
   );
 });
+
+// ---------------- jazz show marquee ----------------
+
+/** The stage marquee: what the band is playing, who leads it, and the moment. */
+export function showMarqueeTexture(title: string, artist: string, status: string, accent = GOLD): THREE.CanvasTexture {
+  return draw(1024, 300, (ctx) => {
+    ctx.fillStyle = '#0a070a';
+    ctx.fillRect(0, 0, 1024, 300);
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 6;
+    ctx.strokeRect(10, 10, 1004, 280);
+    ctx.lineWidth = 2;
+    ctx.strokeRect(24, 24, 976, 252);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.font = `600 32px ${SANS}`;
+    ctx.fillStyle = '#d8cfbe';
+    ctx.fillText('— NOW ON STAGE —', 512, 60);
+    ctx.font = `italic 600 80px ${SERIF}`;
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 16;
+    ctx.fillStyle = accent;
+    ctx.fillText(title, 512, 136, 950);
+    ctx.shadowBlur = 0;
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(10,7,10,0.85)';
+    ctx.strokeText(title, 512, 136, 950);
+    ctx.fillText(title, 512, 136, 950);
+    ctx.font = `600 42px ${SERIF}`;
+    ctx.fillStyle = '#f4efe4';
+    ctx.fillText(artist, 512, 202, 930);
+    ctx.font = `bold 30px ${SANS}`;
+    ctx.fillStyle = '#ff4a40';
+    ctx.fillText(status.toUpperCase(), 512, 252, 900);
+  });
+}
+
+// ---------------- baccarat, dice and the lucky wheel ----------------
+
+/** Crimson Punto Banco layout: banker and player arcs, tie box and the pair spots. */
+export const baccaratFeltTexture = once(() =>
+  draw(1024, 560, (ctx) => {
+    const g = ctx.createRadialGradient(512, 200, 40, 512, 280, 620);
+    g.addColorStop(0, '#8c1424');
+    g.addColorStop(1, '#3e0610');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 1024, 560);
+    ctx.strokeStyle = GOLD;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const arc = (r: number, label: string, y: number) => {
+      ctx.lineWidth = 5;
+      ctx.beginPath();
+      ctx.ellipse(512, 30, r * 1.5, r, 0, Math.PI * 0.12, Math.PI * 0.88);
+      ctx.stroke();
+      ctx.fillStyle = GOLD;
+      ctx.font = `bold 44px ${SERIF}`;
+      ctx.fillText(label, 512, y);
+    };
+    arc(230, 'TIE  8 TO 1', 200);
+    arc(330, 'BANKER', 316);
+    arc(430, 'PLAYER', 418);
+    ctx.lineWidth = 4;
+    for (const [x, label] of [[190, 'P PAIR'], [834, 'B PAIR']] as const) {
+      ctx.beginPath();
+      ctx.arc(x, 470, 48, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.font = `22px ${SANS}`;
+      ctx.fillText(label, x, 470);
+    }
+    ctx.font = `italic 30px ${SERIF}`;
+    ctx.fillStyle = 'rgba(244,239,228,0.7)';
+    ctx.fillText('Velvet Noir · Punto Banco', 512, 520);
+  })
+);
+
+/**
+ * Crimson Hi-Lo layout, printed for an elliptical felt 1.5 wide by 1.0 deep (the
+ * station's playing surface): the ladder of earlier cards along the back, a gilt
+ * box for the live card with HIGHER and LOWER either side, the title at the rail.
+ */
+export const hiloFeltTexture = once(() =>
+  draw(1024, 680, (ctx) => {
+    const g = ctx.createRadialGradient(512, 400, 40, 512, 340, 600);
+    g.addColorStop(0, '#9a1828');
+    g.addColorStop(1, '#3a0610');
+    ctx.fillStyle = g;
+    ctx.fillRect(0, 0, 1024, 680);
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.strokeStyle = GOLD;
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.ellipse(512, 340, 486, 318, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.ellipse(512, 340, 468, 302, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    // The ladder: a dashed tray where the earlier cards of the run are laid.
+    ctx.setLineDash([14, 10]);
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(212,175,55,0.65)';
+    ctx.strokeRect(126, 118, 600, 200);
+    ctx.setLineDash([]);
+    ctx.fillStyle = 'rgba(212,175,55,0.8)';
+    ctx.font = `600 24px ${SANS}`;
+    ctx.fillText('THE  LADDER', 426, 94);
+    // The live card's box, with sunburst corners.
+    ctx.strokeStyle = GOLD;
+    ctx.lineWidth = 5;
+    ctx.strokeRect(410, 290, 204, 268);
+    ctx.lineWidth = 2;
+    ctx.strokeRect(398, 278, 228, 292);
+    for (const [cx, cy] of [[398, 278], [626, 278], [398, 570], [626, 570]] as const) {
+      for (let k = 0; k < 5; k++) {
+        const a = (k / 4) * (Math.PI / 2) + (cx > 512 ? (cy > 400 ? 0 : -Math.PI / 2) : cy > 400 ? Math.PI / 2 : Math.PI);
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(a) * 22, cy + Math.sin(a) * 22);
+        ctx.stroke();
+      }
+    }
+    ctx.fillStyle = GOLD;
+    ctx.font = `bold 46px ${SERIF}`;
+    ctx.fillText('HIGHER', 238, 404);
+    ctx.fillText('LOWER', 786, 404);
+    ctx.font = `36px ${SERIF}`;
+    ctx.fillText('\u25B2', 238, 456);
+    ctx.fillText('\u25BC', 786, 456);
+    ctx.font = `italic 34px ${SERIF}`;
+    ctx.fillStyle = 'rgba(244,239,228,0.78)';
+    ctx.fillText('Crimson Hi-Lo', 512, 612);
+    ctx.font = `600 18px ${SANS}`;
+    ctx.fillStyle = 'rgba(212,175,55,0.75)';
+    ctx.fillText('DOUBLE  OR  NOTHING', 512, 650);
+  })
+);
+
+/** The boxes printed on the dice felt: exactly the bets the house takes, with their pays. */
+export const DICE_FELT_BOXES: ReadonlyArray<{
+  title: string;
+  pays: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}> = [
+  { title: 'UNDER 7', pays: '1.25 : 1', x: 40, y: 40, w: 314, h: 150 },
+  { title: 'LUCKY 7', pays: '4.6 : 1', x: 354, y: 40, w: 316, h: 150 },
+  { title: 'OVER 7', pays: '1.25 : 1', x: 670, y: 40, w: 314, h: 150 },
+  { title: 'FIELD  3 · 4 · 9 · 10 · 11', pays: '1 : 1   ·   2 & 12 pay 2 : 1', x: 40, y: 190, w: 944, h: 180 },
+  { title: 'DOUBLES', pays: '4.7 : 1', x: 40, y: 370, w: 314, h: 150 },
+  { title: 'SNAKE EYES', pays: '33 : 1', x: 354, y: 370, w: 316, h: 150 },
+  { title: 'BOXCARS', pays: '33 : 1', x: 670, y: 370, w: 314, h: 150 },
+];
+
+/** The Noir Dice layout, in gold on deep green. */
+export const diceFeltTexture = once(() =>
+  draw(1024, 560, (ctx) => {
+    ctx.fillStyle = '#0b3d2c';
+    ctx.fillRect(0, 0, 1024, 560);
+    ctx.strokeStyle = GOLD;
+    ctx.lineWidth = 5;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    for (const box of DICE_FELT_BOXES) {
+      ctx.strokeRect(box.x, box.y, box.w, box.h);
+      ctx.fillStyle = box.title === 'LUCKY 7' ? '#ff6a5e' : GOLD;
+      ctx.font = `bold 46px ${SERIF}`;
+      ctx.fillText(box.title, box.x + box.w / 2, box.y + box.h * 0.4, box.w - 24);
+      ctx.fillStyle = '#e9e2d2';
+      ctx.font = `bold 28px ${SANS}`;
+      ctx.fillText(box.pays, box.x + box.w / 2, box.y + box.h * 0.75, box.w - 24);
+    }
+  })
+);
+
+/** Die faces, indexed by pip count 1..6 (index 0 is unused). */
+export const dieFaceTextures = once(() => {
+  const pips: Record<number, Array<[number, number]>> = {
+    1: [[0.5, 0.5]],
+    2: [[0.27, 0.27], [0.73, 0.73]],
+    3: [[0.25, 0.25], [0.5, 0.5], [0.75, 0.75]],
+    4: [[0.27, 0.27], [0.73, 0.27], [0.27, 0.73], [0.73, 0.73]],
+    5: [[0.25, 0.25], [0.75, 0.25], [0.5, 0.5], [0.25, 0.75], [0.75, 0.75]],
+    6: [[0.27, 0.22], [0.73, 0.22], [0.27, 0.5], [0.73, 0.5], [0.27, 0.78], [0.73, 0.78]],
+  };
+  return [0, 1, 2, 3, 4, 5, 6].map((n) =>
+    draw(128, 128, (ctx) => {
+      ctx.fillStyle = '#b3121f';
+      ctx.fillRect(0, 0, 128, 128);
+      ctx.strokeStyle = 'rgba(255,220,150,0.5)';
+      ctx.lineWidth = 6;
+      ctx.strokeRect(3, 3, 122, 122);
+      for (const [x, y] of pips[n] ?? []) {
+        ctx.beginPath();
+        ctx.arc(x * 128, y * 128, n === 1 ? 17 : 12, 0, Math.PI * 2);
+        ctx.fillStyle = n === 1 ? GOLD : '#f6f0e2';
+        ctx.fill();
+      }
+    })
+  );
+});
+
+/**
+ * The Daily Lucky Wheel face. Segment `i` spans [i·30°, (i+1)·30°] clockwise from
+ * the top of the canvas, so a segment's centre sits at its landing angle.
+ */
+export function luckyWheelTexture(
+  segments: ReadonlyArray<{ label: string; color: string }>
+): THREE.CanvasTexture {
+  return draw(1024, 1024, (ctx) => {
+    const c = 512;
+    const n = segments.length;
+    const step = (Math.PI * 2) / n;
+    segments.forEach((segment, i) => {
+      // Canvas angles run clockwise from +x; the top is -π/2.
+      const a0 = -Math.PI / 2 + i * step;
+      ctx.beginPath();
+      ctx.moveTo(c, c);
+      ctx.arc(c, c, 500, a0, a0 + step);
+      ctx.closePath();
+      ctx.fillStyle = segment.color;
+      ctx.fill();
+      ctx.strokeStyle = GOLD;
+      ctx.lineWidth = 6;
+      ctx.stroke();
+      const mid = a0 + step / 2;
+      const flipped = Math.cos(mid) < 0;
+      ctx.save();
+      ctx.translate(c, c);
+      ctx.rotate(flipped ? mid + Math.PI : mid);
+      ctx.textAlign = flipped ? 'left' : 'right';
+      ctx.textBaseline = 'middle';
+      ctx.font = `bold 38px ${SANS}`;
+      ctx.fillStyle = i >= n - 2 ? '#1a1205' : '#f6efdc';
+      ctx.fillText(segment.label, flipped ? -470 : 470, 0, 330);
+      ctx.restore();
+    });
+    ctx.beginPath();
+    ctx.arc(c, c, 500, 0, Math.PI * 2);
+    ctx.lineWidth = 14;
+    ctx.strokeStyle = GOLD;
+    ctx.stroke();
+  });
+}

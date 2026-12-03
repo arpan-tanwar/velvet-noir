@@ -8,6 +8,8 @@ const QUICK = ['Nice hand', 'Good luck', 'Well played'] as const;
 
 export function ChatPanel() {
   const log = useCasinoStore((s) => s.chatLog);
+  const mutedIds = useCasinoStore((s) => s.mutedPlayerIds);
+  const mutedNames = useCasinoStore((s) => s.mutedPlayerNames);
   const myId = useCasinoStore((s) => s.lobby?.yourPlayerId);
   const tableId = useCasinoStore((s) => s.table?.tableId);
   const [open, setOpen] = useState(false);
@@ -16,7 +18,9 @@ export function ChatPanel() {
   const list = useRef<HTMLUListElement>(null);
 
   // At a table I hear that table and the open floor; on foot, everything sent my way.
-  const messages = log.filter((m) => !m.tableId || !tableId || m.tableId === tableId);
+  const messages = log.filter(
+    (m) => (!m.tableId || !tableId || m.tableId === tableId) && !mutedIds.includes(m.playerId)
+  );
   const lastId = messages.at(-1)?.id ?? null;
   const unread = open
     ? 0
@@ -63,11 +67,33 @@ export function ChatPanel() {
             {messages.length === 0 && <li className="chat__empty">Nobody has spoken yet.</li>}
             {messages.map((m) => (
               <li key={m.id} className={m.playerId === myId ? 'chat__mine' : undefined}>
-                <strong>
-                  {m.displayName}
-                  {m.isBot ? ' (house)' : ''}
-                </strong>{' '}
-                {m.message}
+                <span className="chat__line">
+                  <strong>
+                    {m.displayName}
+                    {m.isBot ? ' (house)' : ''}
+                  </strong>{' '}
+                  {m.message}
+                </span>
+                {m.playerId !== myId && !m.isBot && (
+                  <span className="chat__actions">
+                    <button
+                      type="button"
+                      className="link"
+                      title={`Mute ${m.displayName}`}
+                      onClick={() => casinoStore.getState().mutePlayer(m.playerId, m.displayName)}
+                    >
+                      Mute
+                    </button>
+                    <button
+                      type="button"
+                      className="link"
+                      title="Report & hide message"
+                      onClick={() => casinoStore.getState().reportChatMessage(m.id)}
+                    >
+                      Report
+                    </button>
+                  </span>
+                )}
               </li>
             ))}
           </ul>
@@ -78,6 +104,25 @@ export function ChatPanel() {
               </button>
             ))}
           </div>
+          {mutedIds.length > 0 && (
+            <div className="chat__muted" role="region" aria-label="Muted guests">
+              <span className="chat__muted-label">Muted ({mutedIds.length}):</span>
+              {mutedIds.map((pid) => {
+                const label = mutedNames[pid] ?? pid.slice(0, 10);
+                return (
+                  <button
+                    key={pid}
+                    type="button"
+                    className="btn btn--small"
+                    title={`Unmute ${label}`}
+                    onClick={() => casinoStore.getState().unmutePlayer(pid)}
+                  >
+                    Unmute {label}
+                  </button>
+                );
+              })}
+            </div>
+          )}
           <form className="chat__form" onSubmit={submit}>
             <input
               value={draft}

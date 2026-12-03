@@ -2,7 +2,7 @@
   "name": "velvet-noir",
   "private": true,
   "version": "0.2.0",
-  "description": "Project Velvet Noir — Closed-Loop 2.5D Forensic Graphic Noir Social Casino (Next.js + Canvas/Three.js + Express + Socket.io + Memory/Redis)",
+  "description": "Velvet Noir — 3D Social Casino workspace",
   "scripts": {
     "dev": "pnpm --filter @velvet-noir/web dev",
     "dev:web": "pnpm --filter @velvet-noir/web dev",

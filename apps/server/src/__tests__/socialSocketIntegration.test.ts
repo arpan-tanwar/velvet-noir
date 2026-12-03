@@ -176,10 +176,11 @@ describe('Socket.io: roulette, chat, toast, tips, cosmetics, sit-out, queue', ()
     const toast = await b.waitFor('glass_toasted', (t) => t.playerId === 'bar-a', since);
     expect(toast.drinkName).toBe('Velvet Negroni');
 
-    const tip = await a.request('tip_dealer', { tableId: 'PUBLIC-1:blackjack-1', amount: 20 });
+    // Tip XP scales with the tip (>= 25 chips earns XP), so tip 50.
+    const tip = await a.request('tip_dealer', { tableId: 'PUBLIC-1:blackjack-1', amount: 50 });
     expect(isRejected(tip)).toBe(false);
     const tipped = await b.waitFor('dealer_tipped', (t) => t.playerId === 'bar-a', since);
-    expect(tipped).toMatchObject({ amount: 20, newBalance: 10_000 - 50 - 20 });
+    expect(tipped).toMatchObject({ amount: 50, newBalance: 10_000 - 50 - 50 });
     await a.waitFor('progression_updated', (p) => p.reason === 'dealer-tip');
     expect(await a.request('tip_dealer', { tableId: 'PUBLIC-1:blackjack-1', amount: 5_000 })).toMatchObject({ code: 'INVALID_INPUT' });
   });

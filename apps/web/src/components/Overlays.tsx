@@ -1,19 +1,32 @@
 'use client';
 
-import { FormEvent, useEffect, useState } from 'react';
+import { FormEvent, useEffect, useRef, useState } from 'react';
 import { GAME_LABEL } from '../canvas/floorLayout';
-import { activeSnapshot, defaultBuyIn } from '../store/selectors';
+import { activeSnapshot, activeTableSummary, defaultBuyIn } from '../store/selectors';
 import { uiStore, useUiStore } from '../store/uiStore';
 import { casinoStore, useCasinoStore } from '../store/useCasinoStore';
+import { BaccaratHud } from './BaccaratHud';
 import { BarMenuModal } from './BarMenuModal';
+import { BlackjackResult } from './BlackjackResult';
+import { CashierStoreModal } from './CashierStoreModal';
+import { Celebrations } from './Celebrations';
 import { ChatPanel } from './ChatPanel';
+import { WheelDock } from './DailyWheel';
+import { DiceHud } from './DiceHud';
+import { HiLoHud } from './HiLoHud';
 import { FairVerifierModal } from './FairVerifierModal';
 import { LeaderboardModal } from './LeaderboardModal';
+import { LeaveConfirm } from './LeaveConfirm';
 import { WardrobeModal } from './WardrobeModal';
 import { formatChips } from './format';
+import { cancelLeave } from './leave';
 import { MiniCard } from './MiniCard';
 import { MissionsDrawer } from './MissionsDrawer';
+import { useFocusTrap } from './Modal';
 import { RoomElevatorModal } from './RoomElevatorModal';
+import { RulesModal } from './RulesModal';
+import { isShowSeat } from './show';
+import { ShowModal } from './ShowModal';
 import { useNow } from './useNow';
 
 function useSeatName(): (seatIndex: number) => string {
@@ -38,6 +51,7 @@ function BuyInDialog() {
       title={table.label}
       subtitle={`${GAME_LABEL[table.gameType]} · Seat ${intent.seatIndex + 1} · limits ${table.minBet}–${table.maxBet}`}
       initial={defaultBuyIn(table, chips)}
+      minBuyIn={Math.min(chips, Math.max(1, table.minBet))}
       bankroll={chips}
     />
   );
@@ -48,18 +62,30 @@ function BuyInForm(props: {
   title: string;
   subtitle: string;
   initial: number;
+  minBuyIn: number;
   bankroll: number;
 }) {
   const [amount, setAmount] = useState(props.initial);
-  const valid = Number.isInteger(amount) && amount > 0 && amount <= props.bankroll;
+  const form = useRef<HTMLFormElement>(null);
+  useFocusTrap(form);
+  const valid = Number.isInteger(amount) && amount >= props.minBuyIn && amount <= props.bankroll;
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (valid) casinoStore.getState().confirmSit(amount);
   };
+  const clamp = (n: number) => Math.max(props.minBuyIn, Math.min(props.bankroll, Math.floor(n)));
+  const presets = [
+    { label: 'Min', value: props.minBuyIn },
+    { label: '25%', value: clamp(props.bankroll * 0.25) },
+    { label: '50%', value: clamp(props.bankroll * 0.5) },
+    { label: 'Max', value: props.bankroll },
+  ];
 
   return (
     <div className="modal">
       <form
+        ref={form}
+        tabIndex={-1}
         className="modal__card"
         role="dialog"
         aria-modal="true"
@@ -74,12 +100,25 @@ function BuyInForm(props: {
           <input
             type="number"
             autoFocus
-            min={1}
+            min={props.minBuyIn}
             max={props.bankroll}
             value={amount}
             onChange={(e) => setAmount(Math.floor(Number(e.target.value)))}
           />
         </label>
+        <div className="buyin__presets" role="group" aria-label="Quick buy-in amounts">
+          {presets.map((p) => (
+            <button
+              key={p.label}
+              type="button"
+              className="btn btn--small"
+              disabled={props.bankroll < props.minBuyIn}
+              onClick={() => setAmount(p.value)}
+            >
+              {p.label} ({formatChips(p.value)})
+            </button>
+          ))}
+        </div>
         <div className="modal__actions">
           <button type="submit" className="btn btn--primary" disabled={!valid}>
             Take seat
@@ -109,6 +148,15 @@ function BuyInForm(props: {
 }
 
 function SettlementPanel() {
+  const game = useCasinoStore((s) => activeTableSummary(s)?.gameType);
+  return game === 'blackjack' ? <BlackjackResult /> : <ShowdownPanel />;
+}
+
+function ShowdownPanel() {
+  const board = useCasinoStore((s) => {
+    const snapshot = activeSnapshot(s);
+    return snapshot && snapshot.handId === s.settlement?.handId ? snapshot.communityCards : undefined;
+  });
   const settlement = useCasinoStore((s) => s.settlement);
   const myId = useCasinoStore((s) => s.lobby?.yourPlayerId);
   const seatName = useSeatName();
@@ -121,14 +169,33 @@ function SettlementPanel() {
         <p className="eyebrow">
           {settlement.wonByFold ? 'Pot taken uncontested' : 'Showdown'}
         </p>
-        <button
-          type="button"
-          className="link"
-          onClick={() => casinoStore.getState().dismissSettlement()}
-        >
-          Close
-        </button>
+        <div className="panel__headactions">
+          <button
+            type="button"
+            className="link"
+            onClick={() => uiStore.getState().openPanel('fair')}
+          >
+            Verify Fair
+          </button>
+          <button
+            type="button"
+            className="link"
+            onClick={() => casinoStore.getState().dismissSettlement()}
+          >
+            Close
+          </button>
+        </div>
       </header>
+      {board && board.length > 0 && (
+        <div className="panel__hand panel__board">
+          <span>Board</span>
+          <span className="panel__cards">
+            {board.map((card, i) => (
+              <MiniCard key={i} card={{ ...card, faceUp: true }} />
+            ))}
+          </span>
+        </div>
+      )}
       {settlement.awards.map((award) => (
         <p key={award.potIndex} className="panel__award">
           <strong>{award.winnerSeats.map(seatName).join(' & ')}</strong>
@@ -368,8 +435,11 @@ function Panels() {
       if (target && /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName)) return;
       if (event.metaKey || event.ctrlKey || event.altKey) return;
       const ui = uiStore.getState();
-      if (event.key === 'Escape') ui.closePanel();
-      else if (event.code === 'KeyT' && !event.repeat && ui.panel === null) {
+      if (event.key === 'Escape') {
+        // The question on top is answered first.
+        if (ui.confirmLeaveOpen) cancelLeave();
+        else ui.closePanel();
+      } else if (event.code === 'KeyT' && !event.repeat && ui.panel === null) {
         casinoStore.getState().toastGlass();
       } else if (event.code === 'KeyM' && casinoStore.getState().lobby) {
         if (ui.panel === 'missions') ui.closePanel();
@@ -381,8 +451,23 @@ function Panels() {
   }, []);
 
   useEffect(() => {
-    if (!inLobby) uiStore.getState().closePanel();
+    if (inLobby) return;
+    const ui = uiStore.getState();
+    ui.closePanel();
+    ui.setConfirmLeaveOpen(false);
+    ui.setWatchingShow(false);
   }, [inLobby]);
+
+  // Getting up from a show chair, by any route, ends the watching.
+  useEffect(
+    () =>
+      casinoStore.subscribe((state, previous) => {
+        if (isShowSeat(previous.myLoungeSpotId) && !state.myLoungeSpotId && !state.table) {
+          uiStore.getState().setWatchingShow(false);
+        }
+      }),
+    []
+  );
 
   if (!inLobby) return null;
   if (panel === 'bar') return <BarMenuModal />;
@@ -391,6 +476,13 @@ function Panels() {
   if (panel === 'leaderboard') return <LeaderboardModal />;
   if (panel === 'wardrobe') return <WardrobeModal />;
   if (panel === 'fair') return <FairVerifierModal />;
+  if (panel === 'cashier') return <CashierStoreModal key="cashier" />;
+  if (panel === 'wheel') return <WheelDock />;
+  if (panel === 'show') return <ShowModal />;
+  if (panel === 'rules') return <RulesModal />;
+  if (panel === 'baccarat') return <BaccaratHud />;
+  if (panel === 'dice') return <DiceHud />;
+  if (panel === 'hilo') return <HiLoHud />;
   return null;
 }
 
@@ -400,14 +492,19 @@ export function Overlays() {
     <>
       <ContextLostBanner />
       {inLobby && <ChatPanel />}
-      <WaitlistBanner />
-      <SeatOfferPrompt />
       <Panels />
       <BuyInDialog />
       <SettlementPanel />
       <SideshowPanel />
-      <LineNotices />
-      <Toasts />
+      {inLobby && <Celebrations />}
+      {inLobby && <LeaveConfirm />}
+      {/* One column, so notices, offers and queues never sit on top of each other. */}
+      <div className="banners">
+        <LineNotices />
+        <SeatOfferPrompt />
+        <WaitlistBanner />
+        <Toasts />
+      </div>
     </>
   );
 }

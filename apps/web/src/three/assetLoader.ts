@@ -18,7 +18,7 @@ export function getCasinoAssetUrl(assetId: CasinoAssetId): string {
 
 export function preloadCasinoAssets(): void {
   for (const entry of Object.values(CASINO_ASSET_MANIFEST)) {
-    useGLTF.preload(entry.url);
+    useGLTF.preload(entry.url, false, false);
   }
 }
 
@@ -39,7 +39,7 @@ export function prepareShadowScene(source: THREE.Object3D): THREE.Object3D {
  */
 export function useCasinoModel(assetId: CasinoAssetId): THREE.Object3D {
   const { url } = CASINO_ASSET_MANIFEST[assetId];
-  const gltf = useGLTF(url);
+  const gltf = useGLTF(url, false, false);
   return useMemo(() => prepareShadowScene(gltf.scene), [gltf.scene]);
 }
 
@@ -48,6 +48,7 @@ export function useCasinoModel(assetId: CasinoAssetId): THREE.Object3D {
  * runtime validation of external `.glb` assets).
  */
 export function parseGlbBuffer(bytes: Uint8Array | ArrayBuffer): Promise<GLTF> {
+  if (typeof self === 'undefined') (globalThis as Record<string, unknown>).self = globalThis;
   const loader = new GLTFLoader();
   const arrayBuffer =
     bytes instanceof Uint8Array

@@ -16,6 +16,18 @@ export function toastLift(elapsed: number): number {
   return 1 - smooth((t - 0.68) / 0.32);
 }
 
+export const SIP_SECONDS = 1.5;
+
+/** 0 resting, 1 at my lips; up, a held sip, and back down. */
+export function sipLift(elapsed: number): number {
+  const t = elapsed / SIP_SECONDS;
+  if (t <= 0 || t >= 1) return 0;
+  const smooth = (x: number) => x * x * (3 - 2 * x);
+  if (t < 0.3) return smooth(t / 0.3);
+  if (t < 0.62) return 1;
+  return 1 - smooth((t - 0.62) / 0.38);
+}
+
 /**
  * Camera-space height of the lowest visible line at `depth`, allowing for the
  * HUD that covers `inset` of the canvas's `height` pixels.

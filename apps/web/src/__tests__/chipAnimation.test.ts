@@ -1,7 +1,7 @@
 import type { TableChipEvent } from '@velvet-noir/shared-events';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createCasinoStore } from '../store/useCasinoStore';
-import { createChipDirector } from '../three/ChipAnimator3D';
+import { createChipDirector, isMySeat } from '../three/ChipAnimator3D';
 import { chipBreakdown, flightPosition, planChipFlights } from '../three/chipAnimation';
 import { planReelStop, REEL_SYMBOLS, reelRestAngle, reelStopAngle } from '../three/reels';
 import { layoutTables } from '../three/world/layout';
@@ -105,6 +105,38 @@ describe('chip director', () => {
     const [flight] = director.active(0);
     expect(flight.to.x).toBeCloseTo(tables[1].seats[3].stack.x, 1);
   });
+
+  it('reports which seat is being paid, so only my own win plays the jingle', () => {
+    const { store, tables } = setup();
+    const paid: Array<[string, number]> = [];
+    const director = createChipDirector(
+      () => tables,
+      store.getState(),
+      (_, kind, seat) => kind === 'award' && paid.push(['pk', seat])
+    );
+    director.consume(
+      {
+        ...store.getState(),
+        settlement: {
+          tableId: 'pk',
+          handId: 'h2',
+          wonByFold: false,
+          awards: [{ potIndex: 0, amount: 300, winnerSeats: [1, 4], winningRankName: 'x' }],
+          showdownHands: [],
+          updatedBalances: {},
+        },
+      },
+      0
+    );
+    expect(paid).toEqual([
+      ['pk', 1],
+      ['pk', 4],
+    ]);
+    const seatedAt4 = { ...store.getState(), table: { tableId: 'pk', mode: 'seated' as const, seatIndex: 4 } };
+    expect(isMySeat(seatedAt4, 'pk', 4)).toBe(true);
+    expect(isMySeat(seatedAt4, 'pk', 1)).toBe(false);
+    expect(isMySeat(store.getState(), 'pk', 4)).toBe(false);
+  });
 });
 
 describe('slot reels', () => {
@@ -118,5 +150,59 @@ describe('slot reels', () => {
       expect(reelStopAngle(stop, 0)).toBeCloseTo(17.3, 8);
     });
     expect(stops[2].duration).toBeGreaterThan(stops[0].duration);
+  });
+});
+
+describe('wave 3 motion', () => {
+  it('pulls the slot lever down toward the player and springs it back to rest', async () => {
+    const { leverPull } = await import('../three/SlotRow');
+    expect(leverPull(0)).toBe(0);
+    expect(leverPull(0.22)).toBeCloseTo(1.05, 5);
+    expect(leverPull(5)).toBe(0);
+    expect(Math.abs(leverPull(0.9))).toBeLessThan(0.1);
+  });
+
+  it('lands each die on the face the house rolled', async () => {
+    const { dieFaceUp, topFace } = await import('../three/DiceZone');
+    for (let value = 1; value <= 6; value++) {
+      for (const yaw of [0, 0.7, -2.1]) expect(topFace(dieFaceUp(value, yaw))).toBe(value);
+    }
+  });
+
+  it('stops the lucky wheel on the landing angle, after full turns', async () => {
+    const { segmentAt, wheelStopAngle } = await import('../three/WheelKiosk');
+    for (let index = 0; index < 12; index++) {
+      const stop = wheelStopAngle(3.3, index * 30 + 15, 4);
+      expect(stop - 3.3).toBeGreaterThanOrEqual(Math.PI * 8);
+      expect(segmentAt(stop)).toBe(index);
+    }
+  });
+
+  it('raises the glass for a sip and brings it back down', async () => {
+    const { SIP_SECONDS, sipLift } = await import('../three/handsMotion');
+    expect(sipLift(0)).toBe(0);
+    expect(sipLift(SIP_SECONDS * 0.45)).toBe(1);
+    expect(sipLift(SIP_SECONDS)).toBe(0);
+  });
+
+  it('swings opposite arm and leg, and stands still at rest', async () => {
+    const { walkCycle } = await import('../three/FloorAvatars');
+    const stride = walkCycle(Math.PI / 2, 1);
+    expect(stride.hips[0]).toBeGreaterThan(0);
+    expect(stride.hips[1]).toBeLessThan(0);
+    // The left arm swings with the right leg.
+    expect(Math.sign(stride.shoulders[0])).toBe(Math.sign(stride.hips[1]));
+    const still = walkCycle(1.3, 0);
+    expect([...still.hips, ...still.knees, still.bob, still.twist].every((v) => Math.abs(v) < 1e-12)).toBe(true);
+  });
+
+  it('cues the stage lights from the show phase and the soloist', async () => {
+    const { lightingCue } = await import('../three/JazzStage');
+    expect(lightingCue({ phase: 'SOLO', soloInstrument: 'sax' }).target).toBe('sax');
+    expect(lightingCue({ phase: 'SOLO', soloInstrument: 'bass' }).target).toBe('bass');
+    const encore = lightingCue({ phase: 'ENCORE', soloInstrument: 'piano' });
+    const interval = lightingCue({ phase: 'INTERMISSION', soloInstrument: 'piano' });
+    expect(encore.washPower).toBeGreaterThan(interval.washPower);
+    expect(lightingCue(null).target).toBe('centre');
   });
 });

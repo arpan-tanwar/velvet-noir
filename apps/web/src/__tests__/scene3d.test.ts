@@ -48,6 +48,9 @@ async function mountHall() {
   const { TABLES, summary } = await import('./fixtures3d');
   const { RouletteZone } = await import('../three/RouletteZone');
   const { LeaderboardKiosk } = await import('../three/LeaderboardKiosk');
+  const { BaccaratZone } = await import('../three/BaccaratZone');
+  const { DiceZone } = await import('../three/DiceZone');
+  const { WheelKiosk } = await import('../three/WheelKiosk');
 
   // <Canvas> does this itself; a bare root has to be told about three.
   extend(THREE as never);
@@ -92,7 +95,10 @@ async function mountHall() {
     h(VelvetBar, { mood }),
     h(JazzStage, { mood }),
     h(RouletteZone, { placement: roulette, summary: rouletteSummary, mood }),
-    h(LeaderboardKiosk, { mood })
+    h(LeaderboardKiosk, { mood }),
+    h(BaccaratZone, { mood }),
+    h(DiceZone, { mood }),
+    h(WheelKiosk, { mood })
     );
   };
   let store!: ReturnType<typeof root.render>;
@@ -114,7 +120,7 @@ describe('3D hall', () => {
     await act(async () => {
       for (let frame = 1; frame <= 5; frame++) hall.store.getState().advance(frame * 16, true);
     });
-  });
+  }, 25_000);
 
   afterAll(async () => {
     await act(async () => hall.root.unmount());
@@ -169,6 +175,12 @@ describe('3D hall', () => {
     expect(named('roulette:rotor')).toHaveLength(1);
     expect(named('roulette:ball')).toHaveLength(1);
     expect(named('kiosk:leaderboard')).toHaveLength(1);
+    expect(named('zone:baccarat')).toHaveLength(1);
+    expect(named('zone:dice')).toHaveLength(1);
+    expect(named('dice:0')).toHaveLength(1);
+    expect(named('zone:wheel')).toHaveLength(1);
+    expect(named('wheel:disc')).toHaveLength(1);
+    expect(named('stage:marquee')).toHaveLength(1);
     // The model's static turret makes way for the spinning one.
     expect(named('WheelGoldTurret').map((o) => o.visible)).toEqual([false]);
   });
@@ -183,7 +195,7 @@ describe('3D hall', () => {
     const before = casinoStore.getState();
     casinoStore.setState({
       table: { tableId: 'tp', mode: 'seated', seatIndex: 0 },
-      myDrink: 'velvet-negroni',
+      myDrink: { drinkId: 'velvet-negroni', sipsLeft: 4, expiresAt: Date.now() + 60_000 },
       equippedCosmetics: {
         suit: 'onyx-tuxedo',
         cuffs: 'crimson-cuffs',
@@ -223,7 +235,12 @@ describe('3D hall', () => {
       expect(seen.y).toBeLessThan(-0.25);
       expect(seen.y).toBeGreaterThan(-covered);
     }
-    const glass = scene.getObjectByName('hands:drink')!.position.clone().project(camera);
+    // The glass is held in my right hand, inside the view.
+    const held = scene.getObjectByName('hands:drink')!;
+    let parent = held.parent;
+    while (parent && parent.name !== 'hands') parent = parent.parent;
+    expect(parent?.name).toBe('hands');
+    const glass = held.getWorldPosition(new THREE.Vector3()).project(camera);
     expect(Math.abs(glass.x)).toBeLessThan(1);
     expect(Math.abs(glass.y)).toBeLessThan(covered);
 

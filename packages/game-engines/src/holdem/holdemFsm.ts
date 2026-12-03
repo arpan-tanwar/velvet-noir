@@ -85,6 +85,9 @@ export interface HoldemTableState {
   turnExpiresAtMs: number;
   serverSeedHex: string;
   serverSeedHash: string;
+  /** Pre-committed seed/hash published before client seeds arrive for the next deal. */
+  nextServerSeedHex?: string;
+  nextServerSeedHash?: string;
   concatenatedClientSeeds: string;
   shuffledDeck: ProtoCard[];
   deckCursor: number;
@@ -154,6 +157,7 @@ export function createInitialHoldemTable(
   for (let i = 0; i < config.maxSeats; i++) {
     seats.push(createEmptySeat(i));
   }
+  const initialNext = generateServerSeed();
 
   return {
     config,
@@ -172,7 +176,9 @@ export function createInitialHoldemTable(
     turnStartedAtMs: 0,
     turnExpiresAtMs: 0,
     serverSeedHex: '',
-    serverSeedHash: '',
+    serverSeedHash: initialNext.serverSeedHash,
+    nextServerSeedHex: initialNext.serverSeedHex,
+    nextServerSeedHash: initialNext.serverSeedHash,
     concatenatedClientSeeds: '',
     shuffledDeck: [],
     deckCursor: 0,
@@ -430,9 +436,15 @@ export function startHoldemBlindCollection(
   next.lastSettlement = null;
   next.lastSeedReveal = null;
 
-  const { serverSeedHex, serverSeedHash } = generateServerSeed();
-  next.serverSeedHex = serverSeedHex;
-  next.serverSeedHash = serverSeedHash;
+  const committed =
+    current.nextServerSeedHex && current.nextServerSeedHash
+      ? { serverSeedHex: current.nextServerSeedHex, serverSeedHash: current.nextServerSeedHash }
+      : generateServerSeed();
+  next.serverSeedHex = committed.serverSeedHex;
+  next.serverSeedHash = committed.serverSeedHash;
+  const upcoming = generateServerSeed();
+  next.nextServerSeedHex = upcoming.serverSeedHex;
+  next.nextServerSeedHash = upcoming.serverSeedHash;
 
   const prevDealer = next.dealerSeatIndex;
   const nextDealer =

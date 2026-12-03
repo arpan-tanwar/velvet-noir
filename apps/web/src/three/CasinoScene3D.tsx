@@ -1,12 +1,12 @@
 'use client';
 
 /** The Midnight Onyx & Gold hall: one WebGL canvas driven entirely by the casino store. */
-import { Environment, Lightformer } from '@react-three/drei';
+import { Environment, Lightformer, useProgress } from '@react-three/drei';
 import type { TableSummary } from '@velvet-noir/shared-events';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
-import { Bloom, EffectComposer, ToneMapping, Vignette } from '@react-three/postprocessing';
+import { Bloom, EffectComposer, SMAA, ToneMapping, Vignette } from '@react-three/postprocessing';
 import { ToneMappingMode } from 'postprocessing';
-import { Suspense, useEffect, useMemo, useRef } from 'react';
+import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { PREVIEW_TABLES } from '../canvas/floorLayout';
 import { QualityPreset, uiStore, useUiStore } from '../store/uiStore';
@@ -17,26 +17,29 @@ import { preloadCasinoAssets } from './assetLoader';
 import { ChipAnimator3D } from './ChipAnimator3D';
 import { FirstPersonControls3D } from './FirstPersonControls3D';
 import { FirstPersonHands3D } from './FirstPersonHands3D';
+import { HiLoZone } from './HiLoZone';
 import { LeaderboardKiosk } from './LeaderboardKiosk';
 import { RouletteZone } from './RouletteZone';
 import { FloorAvatars } from './FloorAvatars';
 import { InstancedModel, Vec3 } from './instancing';
 import { JazzStage } from './JazzStage';
-import { Lounge } from './Lounge';
+import { BaccaratZone } from './BaccaratZone';
+import { DiceZone } from './DiceZone';
+import { Lounge, LoungeSitters } from './Lounge';
+import { WheelKiosk } from './WheelKiosk';
 import { GOLD } from './primitives';
 import { RoomMood, roomMood } from './roomMood';
 import { SlotRow } from './SlotRow';
 import { TableZone } from './TableZone';
 import { VelvetBar } from './VelvetBar';
 import {
-  BAR,
-  BAR_STOOL_Z,
-  BISTRO_STOOLS,
+  BACCARAT_STOOLS,
   buildObstacles,
   buildTargets,
   InteractionTarget,
   layoutSlots,
   layoutTables,
+  LOUNGE_SEATS,
   TablePlacement,
 } from './world/layout';
 
@@ -60,24 +63,29 @@ const HALL_PREVIEW: readonly TableSummary[] = [
   },
 ];
 
-/** Every stool in the hall in one set of draw calls; my own chair is left out. */
+/**
+ * Every stool in the hall in one set of draw calls, each turned so its backrest is
+ * behind whoever sits on it; my own card-table chair is left out.
+ */
 export function Stools({ tables }: { tables: readonly TablePlacement[] }) {
   const mine = useCasinoStore((s) =>
     s.table?.mode === 'seated' ? `${s.table.tableId}:${s.table.seatIndex}` : null
   );
-  const positions = useMemo<Vec3[]>(
-    () => [
+  const { positions, rotations } = useMemo(() => {
+    const spots: Array<{ x: number; z: number; yaw: number }> = [
       ...tables.flatMap((table) =>
-        table.seats
-          .filter((spot) => `${table.tableId}:${spot.seatIndex}` !== mine)
-          .map((spot): Vec3 => [spot.x, 0, spot.z])
+        table.seats.filter((spot) => `${table.tableId}:${spot.seatIndex}` !== mine)
       ),
-      ...BAR_STOOL_Z.map((z): Vec3 => [BAR.x - 0.95, 0, BAR.z + z]),
-      ...BISTRO_STOOLS.map((spot): Vec3 => [spot.x, 0, spot.z]),
-    ],
-    [tables, mine]
-  );
-  return <InstancedModel assetId="casino-stool" positions={positions} />;
+      // Bar stools, bistro chairs and the show seats; booths have banquettes.
+      ...LOUNGE_SEATS.filter((seat) => seat.kind !== 'booth'),
+      ...BACCARAT_STOOLS,
+    ];
+    return {
+      positions: spots.map((spot): Vec3 => [spot.x, 0, spot.z]),
+      rotations: spots.map((spot) => spot.yaw),
+    };
+  }, [tables, mine]);
+  return <InstancedModel assetId="casino-stool" positions={positions} rotationsY={rotations} />;
 }
 
 /** Gold ring on the floor around whatever the player is aiming at. */
@@ -116,27 +124,70 @@ function Reflections({ mood }: { mood: RoomMood }) {
   );
 }
 
-function World({ insetBottom }: { insetBottom: number }) {
+/**
+ * Shadows from the table lamps barely change frame to frame: re-render the shadow
+ * maps at a fixed, preset-dependent rate instead of on every frame.
+ */
+export const SHADOW_HZ: Record<QualityPreset, number> = { low: 4, balanced: 15, ultra: 30 };
+
+function ShadowBudget({ quality }: { quality: QualityPreset }) {
+  const gl = useThree((s) => s.gl);
+  const since = useRef(0);
+  useEffect(() => {
+    gl.shadowMap.autoUpdate = false;
+    gl.shadowMap.needsUpdate = true;
+    return () => {
+      gl.shadowMap.autoUpdate = true;
+    };
+  }, [gl]);
+  useFrame((_, dt) => {
+    since.current += dt;
+    if (since.current >= 1 / SHADOW_HZ[quality]) {
+      since.current = 0;
+      gl.shadowMap.needsUpdate = true;
+    }
+  });
+  return null;
+}
+
+/**
+ * Read-only probe for the browser smoke test, installed only with `?smoke` in the
+ * address: for each card in the room, how far it is from its resting place. It
+ * says nothing about ranks, suits or owners.
+ */
+function SmokeProbe() {
+  const scene = useThree((s) => s.scene);
+  useEffect(() => {
+    if (!new URLSearchParams(window.location.search).has('smoke')) return;
+    const probe = window as unknown as { __velvetCards?: () => { off: number; visible: boolean }[] };
+    probe.__velvetCards = () => {
+      const cards: { off: number; visible: boolean }[] = [];
+      scene.traverse((node) => {
+        const rest = node.userData.cardRest as [number, number, number] | undefined;
+        if (!rest) return;
+        const { x, y, z } = node.position;
+        cards.push({ off: Math.hypot(x - rest[0], y - rest[1], z - rest[2]), visible: node.visible });
+      });
+      return cards;
+    };
+    return () => {
+      delete probe.__velvetCards;
+    };
+  }, [scene]);
+  return null;
+}
+
+function World({ insetBottom, insetTop }: { insetBottom: number; insetTop: number }) {
   const lobbyTables = useCasinoStore((s) => s.lobby?.tables);
   const roomTier = useCasinoStore((s) => s.roomTier);
+  const quality = useUiStore((s) => s.quality);
   const mood = roomMood(roomTier);
-  // The chair I am in, or walking to, is turned toward the front of its table.
-  const heroTable = useCasinoStore((s) =>
-    s.table?.mode === 'seated' ? s.table.tableId : (s.pendingSit?.tableId ?? null)
-  );
-  const heroSeat = useCasinoStore((s) =>
-    s.table?.mode === 'seated' ? s.table.seatIndex : (s.pendingSit?.seatIndex ?? null)
-  );
   const summaries = lobbyTables ?? HALL_PREVIEW;
-  // Geometry depends only on which tables exist, not on pots or phases.
+  // Geometry depends only on which tables exist, not on pots or phases. Chairs stay
+  // put when I sit: everyone sees every seat in the same place.
   const layoutKey = summaries.map((t) => `${t.tableId}:${t.gameType}:${t.maxSeats}`).join('|');
   const layout = useMemo(() => {
-    const tables = layoutTables(
-      summaries,
-      heroTable !== null && heroSeat !== null
-        ? { tableId: heroTable, seatIndex: heroSeat }
-        : null
-    );
+    const tables = layoutTables(summaries);
     const slots = layoutSlots(summaries);
     return {
       tables,
@@ -145,20 +196,24 @@ function World({ insetBottom }: { insetBottom: number }) {
       obstacles: buildObstacles(tables, slots),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [layoutKey, heroTable, heroSeat]);
+  }, [layoutKey]);
 
   return (
     <>
       <color attach="background" args={[mood.background]} />
       <fog attach="fog" args={[mood.background, mood.fogNear, mood.fogFar]} />
+      {/* A low, warm fill: the lamps and neon do the real lighting. */}
       <ambientLight color={mood.ambient} intensity={mood.ambientIntensity} />
-      <hemisphereLight args={[mood.ambient, '#1a1216', 0.9]} />
-      <directionalLight position={[6, 9, 8]} color={mood.spot} intensity={0.55} />
+      <hemisphereLight args={[mood.ambient, '#0c0709', 0.38]} />
+      <directionalLight position={[6, 9, 8]} color={mood.spot} intensity={0.32} />
       <Reflections mood={mood} />
+      <ShadowBudget quality={quality} />
+      <SmokeProbe />
       <Suspense fallback={null}>
         <Architecture mood={mood} />
         <Ceiling mood={mood} />
         <Lounge mood={mood} />
+        <LoungeSitters />
         <Stools tables={layout.tables} />
         {layout.tables.map((placement) => {
           const summary = summaries.find((t) => t.tableId === placement.tableId);
@@ -166,6 +221,10 @@ function World({ insetBottom }: { insetBottom: number }) {
           const Zone = placement.gameType === 'roulette' ? RouletteZone : TableZone;
           return <Zone key={placement.tableId} placement={placement} summary={summary} mood={mood} />;
         })}
+        <BaccaratZone mood={mood} />
+        <DiceZone mood={mood} />
+        <HiLoZone mood={mood} />
+        <WheelKiosk mood={mood} />
         <LeaderboardKiosk mood={mood} />
         <SlotRow slots={layout.slots} mood={mood} />
         <VelvetBar mood={mood} />
@@ -174,7 +233,7 @@ function World({ insetBottom }: { insetBottom: number }) {
       </Suspense>
       <ChipAnimator3D tables={layout.tables} />
       <HoverRing targets={layout.targets} />
-      <FirstPersonControls3D {...layout} insetBottom={insetBottom} />
+      <FirstPersonControls3D {...layout} insetBottom={insetBottom} insetTop={insetTop} />
       {/* After the controls, so the hands follow this frame's camera. */}
       <FirstPersonHands3D tables={layout.tables} insetBottom={insetBottom} />
     </>
@@ -188,16 +247,20 @@ export const QUALITY_DPR: Record<QualityPreset, [number, number]> = {
   ultra: [1, 2],
 };
 
+/** Post-pass anti-aliasing keeps thin gold trims crisp without MSAA FBO blits that can black-screen on Metal/WebGL2. */
+export const MSAA_SAMPLES: Record<QualityPreset, number> = { low: 0, balanced: 0, ultra: 0 };
+
 /**
  * Bloom only catches what is brighter than white (neon, bulbs, gilt speculars);
  * tone mapping moves into the composer, which switches the renderer's own off.
  */
-export function PostEffects() {
+export function PostEffects({ quality = 'balanced' }: { quality?: QualityPreset }) {
   return (
-    <EffectComposer multisampling={0}>
-      <Bloom mipmapBlur luminanceThreshold={1.08} intensity={0.42} />
-      <Vignette darkness={0.42} />
+    <EffectComposer multisampling={MSAA_SAMPLES[quality]}>
+      <Bloom mipmapBlur luminanceThreshold={1.08} intensity={0.45} />
+      <Vignette darkness={0.5} offset={0.32} />
       <ToneMapping mode={ToneMappingMode.ACES_FILMIC} />
+      <SMAA />
     </EffectComposer>
   );
 }
@@ -228,22 +291,61 @@ function ContextGuard() {
   return null;
 }
 
-export default function CasinoScene3D({ insetBottom = 0 }: { insetBottom?: number }) {
+/** Noir progress screen shown while 3D models & textures stream in, fading out once ready. */
+function WorldLoader() {
+  const { active, progress, loaded, total } = useProgress();
+  const [hidden, setHidden] = useState(false);
+  const doneOnce = useRef(false);
+  useEffect(() => {
+    if (doneOnce.current) return;
+    if (!active && (loaded > 0 || total === 0)) {
+      const id = setTimeout(() => {
+        doneOnce.current = true;
+        setHidden(true);
+      }, 220);
+      return () => clearTimeout(id);
+    }
+  }, [active, loaded, total]);
+  if (hidden || doneOnce.current) return null;
+  const pct = Math.min(100, Math.round(progress));
+  return (
+    <div
+      className={`world-loader${!active ? ' world-loader--done' : ''}`}
+      role="status"
+      aria-live="polite"
+      aria-label={`Loading Velvet Noir casino floor ${pct}%`}
+    >
+      <div className="world-loader__card">
+        <span className="eyebrow">Entering the Floor</span>
+        <strong className="world-loader__title">VELVET NOIR</strong>
+        <div className="world-loader__bar">
+          <div className="world-loader__fill" style={{ width: `${pct}%` }} />
+        </div>
+        <span className="world-loader__pct">{pct}%</span>
+      </div>
+    </div>
+  );
+}
+
+export default function CasinoScene3D({ insetBottom = 0, insetTop = 0 }: { insetBottom?: number; insetTop?: number }) {
   const quality = useUiStore((s) => s.quality);
   const contextLost = useUiStore((s) => s.contextLost);
   return (
-    <Canvas
-      shadows="percentage"
-      dpr={QUALITY_DPR[quality]}
-      camera={{ fov: 62, near: 0.1, far: 80, position: [0, 2.7, 12.5] }}
-      gl={{ antialias: true, powerPreference: 'high-performance', toneMappingExposure: 1.35 }}
-      style={{ touchAction: 'none' }}
-      aria-label="3D casino floor. Walk with W A S D or arrow keys, drag or click to look, press E to interact."
-    >
-      <World insetBottom={insetBottom} />
-      <ContextGuard />
-      {/* Rebuilt after a context loss: its buffers do not survive one. */}
-      {quality !== 'low' && !contextLost && <PostEffects />}
-    </Canvas>
+    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
+      <Canvas
+        shadows="percentage"
+        dpr={QUALITY_DPR[quality]}
+        camera={{ fov: 62, near: 0.1, far: 80, position: [0, 2.7, 12.5] }}
+        gl={{ antialias: quality === 'low', powerPreference: 'high-performance', toneMappingExposure: 1.3 }}
+        style={{ touchAction: 'none' }}
+        aria-label="3D casino floor. Walk with W A S D or arrow keys, drag or click to look, press E to interact. Move to stand up from a lounge seat."
+      >
+        <World insetBottom={insetBottom} insetTop={insetTop} />
+        <ContextGuard />
+        {/* Rebuilt after a context loss: its buffers do not survive one. */}
+        {quality !== 'low' && !contextLost && <PostEffects quality={quality} />}
+      </Canvas>
+      <WorldLoader />
+    </div>
   );
 }

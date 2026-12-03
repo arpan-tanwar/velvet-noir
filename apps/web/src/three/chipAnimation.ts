@@ -36,6 +36,7 @@ export interface ChipFlight {
   to: Point3;
   startMs: number;
   durationMs: number;
+  arc?: number;
 }
 
 export function planChipFlights(
@@ -43,12 +44,14 @@ export function planChipFlights(
   from: Point3,
   to: Point3,
   amount: number,
-  startMs: number
+  startMs: number,
+  kind: 'bet' | 'award' = 'bet'
 ): ChipFlight[] {
   return chipBreakdown(amount).map((value, i) => {
     // Golden-angle scatter: stable, and chips never land exactly on top of each other.
     const angle = i * 2.39996;
     const spread = 0.025 + (i % 3) * 0.022;
+    const arc = kind === 'award' ? 0.07 + (i % 3) * 0.018 : 0.22 + (i % 4) * 0.032;
     return {
       key: `${id}:${i}`,
       value,
@@ -59,7 +62,8 @@ export function planChipFlights(
         z: to.z + Math.sin(angle) * spread,
       },
       startMs: startMs + i * STAGGER_MS,
-      durationMs: FLIGHT_MS,
+      durationMs: kind === 'award' ? FLIGHT_MS * 1.15 : FLIGHT_MS,
+      arc,
     };
   });
 }
@@ -71,13 +75,18 @@ export interface FlightSample extends Point3 {
 
 const easeOut = (t: number) => 1 - (1 - t) ** 3;
 
-export function flightPosition(flight: ChipFlight, nowMs: number, arc = 0.28): FlightSample {
+export function flightPosition(flight: ChipFlight, nowMs: number, arcOverride?: number): FlightSample {
   const progress = Math.min(1, Math.max(0, (nowMs - flight.startMs) / flight.durationMs));
-  const t = easeOut(progress);
+  const arc = arcOverride ?? flight.arc ?? 0.28;
+  // Main arc lands at 0.85; final 0.15 adds a subtle tabletop settle bounce.
+  const travel = Math.min(1, progress / 0.85);
+  const t = easeOut(travel);
+  const settleBounce =
+    progress > 0.85 && progress < 1 ? Math.sin(((progress - 0.85) / 0.15) * Math.PI) * 0.016 : 0;
   const { from, to } = flight;
   return {
     x: from.x + (to.x - from.x) * t,
-    y: from.y + (to.y - from.y) * t + Math.sin(Math.PI * t) * arc,
+    y: from.y + (to.y - from.y) * t + Math.sin(Math.PI * t) * arc + settleBounce,
     z: from.z + (to.z - from.z) * t,
     progress,
     done: progress >= 1,

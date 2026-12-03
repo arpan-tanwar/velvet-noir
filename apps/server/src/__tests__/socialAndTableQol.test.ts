@@ -82,7 +82,7 @@ describe('Velvet Bar drink prop, toast & dealer tips', () => {
     expect(h.lobbyManager.toastGlass('ghost', { roomCode: 'PUBLIC-1' })).toMatchObject({ ok: false, code: 'ROOM_NOT_FOUND' });
   });
 
-  it('tip_dealer debits the wallet, grants +10 XP and broadcasts dealer_tipped', async () => {
+  it('tip_dealer debits the wallet, grants tip-scaled XP (1 per 25 chips) and broadcasts dealer_tipped', async () => {
     const h = await createHarness({ progression: true });
     await h.join('p1');
     h.broadcaster.clear();
@@ -91,7 +91,7 @@ describe('Velvet Bar drink prop, toast & dealer tips', () => {
     await h.settle();
     expect(await h.wallet('p1')).toBe(9_975);
     const user = (await h.economy.getUser('p1'))!;
-    expect(user.xp).toBe(10);
+    expect(user.xp).toBe(1); // computeDealerTipXp(25)
     expect(user.bankroll).toBe(9_975);
     expect(h.economy.getLedgerEntries('p1').some((e) => e.reason === 'DEALER_TIP' && e.chipDelta === -25)).toBe(true);
     expect(h.broadcaster.events.find((e) => e.event === 'dealer_tipped')?.target).toEqual({ kind: 'lobby', roomCode: 'PUBLIC-1' });

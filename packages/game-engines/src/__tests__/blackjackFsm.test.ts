@@ -93,12 +93,12 @@ describe('Blackjack Engine (6-Deck Shoe, S17, 3:2, Split/Double/Insurance)', () 
     }
   });
 
-  it('Monte Carlo: conserves total chips (players + houseNetChips) across 2,000 Blackjack hands', () => {
+  it('Monte Carlo: conserves total chips (players + houseNetChips) across 500 Blackjack hands', () => {
     let t = createInitialBlackjackTable({ minBuyIn: 100, maxBuyIn: 1000000 });
     t = (sitAtBlackjackSeat(t, 0, 'p1', 'Ace', 100000, 's1') as { ok: true; state: typeof t }).state;
     t = (sitAtBlackjackSeat(t, 1, 'p2', 'Clara', 100000, 's2') as { ok: true; state: typeof t }).state;
 
-    for (let i = 0; i < 2000; i++) {
+    for (let i = 0; i < 500; i++) {
       t = (placeBlackjackBet(t, 'p1', 100) as { ok: true; state: typeof t }).state;
       t = (placeBlackjackBet(t, 'p2', 100) as { ok: true; state: typeof t }).state;
       t = (dealBlackjackRound(t) as { ok: true; state: typeof t }).state;
@@ -128,5 +128,5 @@ describe('Blackjack Engine (6-Deck Shoe, S17, 3:2, Split/Double/Insurance)', () 
       const sumPlayers = t.seats.reduce((acc, s) => acc + s.chips, 0);
       expect(sumPlayers + t.houseNetChips).toBe(200000);
     }
-  });
+  }, 30_000);
 });

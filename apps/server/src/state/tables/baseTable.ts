@@ -90,6 +90,10 @@ export interface TableTimings {
   bettingWindowMs: number | null;
   /** Delay before the server acts for a player on autopilot (disconnected past grace / leaving). */
   autopilotActDelayMs: number;
+  /** Roulette: how long the result stays up before the next round opens (default 5.6s, the ball animation). */
+  rouletteSettlementDelayMs?: number;
+  /** Roulette: shared countdown when one of several humans calls the spin (default 10s). */
+  rouletteCallCountdownMs?: number;
   /** House Regular NPCs: delay before bots fill / vacate seats after a seating change. */
   botSeatDelayMs?: number;
   /** House Regular NPCs: think-time window before a bot acts on its turn. */
@@ -193,6 +197,13 @@ export abstract class BaseTableController {
   abstract sideshowRespond(playerId: string, payload: SideshowRespondPayload): TableResult;
   abstract snapshotFor(viewerId: string | null): TableSnapshotEvent;
   abstract summary(): TableSummary;
+  /**
+   * Adds chips to a seated player's stack between hands (`table_rebuy`). The caller has
+   * already debited the wallet; returns false if the seat cannot take chips right now.
+   */
+  abstract addSeatChips(playerId: string, amount: number): boolean;
+  /** A seated player's current stack (chips in front of them, excluding live bets). */
+  abstract seatStack(playerId: string): number;
   /** Server acts for the current active player (turn timeout / autopilot). */
   protected abstract autoActForActive(reason: 'timeout' | 'autopilot'): void;
   /** Vacate a seat immediately when legal (between rounds). Returns true if vacated. */
@@ -243,8 +254,12 @@ export abstract class BaseTableController {
     if (this.isSeated(playerId)) return reject('ALREADY_SEATED', 'Seated players cannot spectate their own table');
     this.spectators.add(playerId);
     this.sendSnapshotTo(playerId);
+    this.sendUpcomingCommitment(playerId);
     return { ok: true, value: undefined };
   }
+
+  /** Sends a newcomer the hash sealing the next round (before they can submit a seed for it). */
+  protected sendUpcomingCommitment(_playerId: string): void {}
 
   removeSpectator(playerId: string): void {
     this.spectators.delete(playerId);
